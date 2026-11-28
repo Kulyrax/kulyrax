@@ -164,23 +164,35 @@ impl Drop for Harness {
     }
 }
 
-/// Send `events`, then wait (up to 5 s) for an `Ack` whose position is `until`.
+/// How long to wait for each `Ack`. These tests check what is acked, not how
+/// fast. The first ack also waits for the adapters' start-up and first
+/// writes: measured 0.9-1.7 s alone and up to 3.3 s under load, and once
+/// over the old 5 s (task 2026-11-29-v1-rc1-release).
+const ACK_WAIT: Duration = Duration::from_secs(30);
+
+/// Send `events`, then wait (up to [`ACK_WAIT`] per ack) for an `Ack` whose
+/// position is `until`. Prints the time from the first send to that ack.
 async fn stream_until(
     endpoint: &str,
     events: Vec<EventEnvelope>,
     until: &str,
 ) -> kulyrax_client::Ack {
     let mut p = Producer::connect(endpoint.to_string()).await.unwrap();
+    let sent = std::time::Instant::now();
     for e in events {
         p.send(e).await.unwrap();
     }
     loop {
-        let ack = tokio::time::timeout(Duration::from_secs(5), p.next_ack())
+        let ack = tokio::time::timeout(ACK_WAIT, p.next_ack())
             .await
             .expect("ack timeout")
             .expect("stream ended before ack")
             .expect("rpc status");
         if ack.position == until {
+            eprintln!(
+                "ack latency: {} ms (position {until})",
+                sent.elapsed().as_millis()
+            );
             return ack;
         }
     }
