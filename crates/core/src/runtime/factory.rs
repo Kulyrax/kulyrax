@@ -7,6 +7,7 @@ use crate::adapter::keyvalue::store::FileKvStore;
 use crate::adapter::sql::sqlite::SqliteAdapter;
 use crate::adapter::{AdapterError, AdapterResult};
 use crate::event::Event;
+use crate::pipeline::AdapterBuildFailure;
 use crate::routing::StorageKind;
 use crate::upcast::UpcasterRegistry;
 
@@ -39,16 +40,6 @@ impl StorageAdapter for FailedAdapter {
             AdapterError::WriteFailed(self.error.clone()),
         )
     }
-}
-
-/// A custom adapter that could not be built: its type is unregistered, or its
-/// factory rejected the entry (e.g. a connection URL that does not parse).
-#[derive(Debug, Clone)]
-pub struct AdapterBuildFailure {
-    /// The adapter's id.
-    pub adapter_id: String,
-    /// Why it could not be built.
-    pub reason: String,
 }
 
 /// Build every configured adapter, sorted by priority. Each adapter gets its
@@ -116,10 +107,7 @@ pub fn build_adapters_reporting_failures(
         match built {
             Ok(adapter) => adapters.push(adapter),
             Err(e) => {
-                failures.push(AdapterBuildFailure {
-                    adapter_id: id.clone(),
-                    reason: e.to_string(),
-                });
+                failures.push(AdapterBuildFailure::new(id.clone(), e.to_string()));
                 adapters.push(Box::new(FailedAdapter {
                     id: id.clone(),
                     priority,

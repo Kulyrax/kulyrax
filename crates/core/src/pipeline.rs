@@ -24,7 +24,6 @@ use crate::routing::{AdapterId, load_routing, route_with_rules};
 use crate::runtime::config::{ConfigError, KulyraxConfig, SourceConfig};
 use crate::runtime::dry_run::DryRunReport;
 use crate::runtime::engine::KulyraxRuntime;
-use crate::runtime::factory::AdapterBuildFailure;
 use crate::runtime::registry::{SourceBuildContext, SourceRegistry};
 use crate::runtime::reload::{FileReloader, ReloadOutcome};
 use crate::runtime::{
@@ -104,6 +103,32 @@ impl fmt::Display for PipelineError {
             }
             PipelineError::Rebuild(e) => write!(f, "rebuild: {e}"),
         }
+    }
+}
+
+/// A custom adapter that could not be built, in
+/// [`PipelineError::AdapterBuild`]: its type is unregistered, or its factory
+/// rejected the entry (e.g. a connection URL that does not parse).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct AdapterBuildFailure {
+    adapter_id: String,
+    reason: String,
+}
+
+impl AdapterBuildFailure {
+    pub(crate) fn new(adapter_id: String, reason: String) -> Self {
+        Self { adapter_id, reason }
+    }
+
+    /// The adapter's id, from its config entry.
+    pub fn adapter_id(&self) -> &str {
+        &self.adapter_id
+    }
+
+    /// Why it could not be built.
+    pub fn reason(&self) -> &str {
+        &self.reason
     }
 }
 

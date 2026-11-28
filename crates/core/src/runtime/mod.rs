@@ -28,9 +28,7 @@ pub use dry_run::{DryRunAdapter, DryRunOutcome, DryRunReport, PlannedWrite};
 #[doc(hidden)]
 pub use engine::KulyraxRuntime;
 #[doc(hidden)]
-pub use factory::{
-    AdapterBuildFailure, build_adapters_from_config, build_adapters_reporting_failures,
-};
+pub use factory::{build_adapters_from_config, build_adapters_reporting_failures};
 #[doc(hidden)]
 pub use registry::{
     AdapterBuildContext, AdapterFactory, AdapterRegistry, MappingSet, SourceBuildContext,

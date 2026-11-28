@@ -174,6 +174,25 @@ fn build_adapters_reports_an_unregistered_type_up_front() {
     assert!(msg.contains("test-never-registered"), "{msg}");
 }
 
+/// The failure is typed and readable through its public path
+/// (`pipeline::AdapterBuildFailure`, accessors only).
+#[test]
+fn build_adapters_failures_are_typed() {
+    use kulyrax_core::pipeline::{AdapterBuildFailure, PipelineError};
+    let mut runtime = runtime_with_one_custom_adapter("test-never-registered");
+    let failures: Vec<AdapterBuildFailure> = match runtime.build_adapters() {
+        Err(PipelineError::AdapterBuild(failures)) => failures,
+        other => panic!("not an AdapterBuild error: {other:?}"),
+    };
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].adapter_id(), "sql-primary");
+    assert!(
+        failures[0].reason().contains("test-never-registered"),
+        "{}",
+        failures[0].reason()
+    );
+}
+
 #[test]
 fn build_adapters_reports_a_factory_rejection_up_front() {
     let mut runtime = runtime_with_one_custom_adapter("test-rejecting");
