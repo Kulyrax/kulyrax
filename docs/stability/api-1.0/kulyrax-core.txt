@@ -1866,7 +1866,7 @@ impl core::marker::UnsafeUnpin for kulyrax_core::pipeline::LoadError
 impl !core::panic::unwind_safe::RefUnwindSafe for kulyrax_core::pipeline::LoadError
 impl !core::panic::unwind_safe::UnwindSafe for kulyrax_core::pipeline::LoadError
 #[non_exhaustive] pub enum kulyrax_core::pipeline::PipelineError
-pub kulyrax_core::pipeline::PipelineError::AdapterBuild(alloc::vec::Vec<kulyrax_core::runtime::factory::AdapterBuildFailure>)
+pub kulyrax_core::pipeline::PipelineError::AdapterBuild(alloc::vec::Vec<kulyrax_core::pipeline::AdapterBuildFailure>)
 pub kulyrax_core::pipeline::PipelineError::AdapterPrepare(alloc::vec::Vec<kulyrax_core::adapter::PrepareFailure>)
 pub kulyrax_core::pipeline::PipelineError::Config(kulyrax_core::runtime::config::ConfigError)
 pub kulyrax_core::pipeline::PipelineError::ConfigParse(kulyrax_core::yaml::YamlError)
@@ -1903,6 +1903,23 @@ impl core::marker::Unpin for kulyrax_core::pipeline::PipelineError
 impl core::marker::UnsafeUnpin for kulyrax_core::pipeline::PipelineError
 impl !core::panic::unwind_safe::RefUnwindSafe for kulyrax_core::pipeline::PipelineError
 impl !core::panic::unwind_safe::UnwindSafe for kulyrax_core::pipeline::PipelineError
+#[non_exhaustive] pub struct kulyrax_core::pipeline::AdapterBuildFailure
+impl kulyrax_core::pipeline::AdapterBuildFailure
+pub fn kulyrax_core::pipeline::AdapterBuildFailure::adapter_id(&self) -> &str
+pub fn kulyrax_core::pipeline::AdapterBuildFailure::reason(&self) -> &str
+impl core::clone::Clone for kulyrax_core::pipeline::AdapterBuildFailure
+pub fn kulyrax_core::pipeline::AdapterBuildFailure::clone(&self) -> Self
+impl core::fmt::Debug for kulyrax_core::pipeline::AdapterBuildFailure
+pub fn kulyrax_core::pipeline::AdapterBuildFailure::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Forget for kulyrax_core::pipeline::AdapterBuildFailure
+impl core::marker::Freeze for kulyrax_core::pipeline::AdapterBuildFailure
+impl core::marker::Move for kulyrax_core::pipeline::AdapterBuildFailure
+impl core::marker::Send for kulyrax_core::pipeline::AdapterBuildFailure
+impl core::marker::Sync for kulyrax_core::pipeline::AdapterBuildFailure
+impl core::marker::Unpin for kulyrax_core::pipeline::AdapterBuildFailure
+impl core::marker::UnsafeUnpin for kulyrax_core::pipeline::AdapterBuildFailure
+impl core::panic::unwind_safe::RefUnwindSafe for kulyrax_core::pipeline::AdapterBuildFailure
+impl core::panic::unwind_safe::UnwindSafe for kulyrax_core::pipeline::AdapterBuildFailure
 #[non_exhaustive] pub struct kulyrax_core::pipeline::ExplainResult
 pub kulyrax_core::pipeline::ExplainResult::depth_warning: bool
 pub kulyrax_core::pipeline::ExplainResult::event: kulyrax_core::event::Event
