@@ -449,13 +449,15 @@ jobs:
       - name: buf breaking against v0.12.2
         run: buf breaking proto --against '.git#tag=v0.12.2,subdir=proto'
 
-  # The Rust API's breaking changes since v0.12.2, as a report (runbook D9).
-  # Phase D breaks the API on purpose, so this job does not fail and is not
-  # required: it lists every breaking change and uploads the list as the
-  # `semver-report` artifact, the checklist for the 1.0 upgrade guide. After
-  # the 1.0.0-rc.1 tag it becomes a strict, required job against that tag.
-  semver-report:
-    name: API changes since v0.12.2 (report)
+  # The Rust API against the 1.0.0-rc.1 tag (runbook G4, docs/stability.md
+  # §0). A required check, and strict: `--release-type minor` checks every
+  # change as a minor release would be checked, so a breaking change to a
+  # public, non-hidden item fails, whatever the workspace version says (a
+  # pre-release or major bump would otherwise allow it). A deliberate break
+  # before 1.0.0 is the owner's decision. The full output is uploaded as the
+  # `semver-report` artifact either way.
+  semver-checks:
+    name: semver-checks against v1.0.0-rc.1
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -466,14 +468,13 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-semver-checks
-      - name: cargo semver-checks against v0.12.2 (report only)
+      - name: cargo semver-checks against v1.0.0-rc.1 (strict)
         run: |
-          set +e
-          cargo semver-checks --workspace --baseline-rev v0.12.2 > semver-report.txt 2>&1
-          echo "cargo semver-checks exit code: $?" >> semver-report.txt
-          grep -E "^--- failure|^     Summary|exit code" semver-report.txt
-          exit 0
-      - uses: actions/upload-artifact@v4
+          set -o pipefail
+          cargo semver-checks --workspace --baseline-rev v1.0.0-rc.1 --release-type minor 2>&1 \
+            | tee semver-report.txt
+      - if: always()
+        uses: actions/upload-artifact@v4
         with:
           name: semver-report
           path: semver-report.txt
