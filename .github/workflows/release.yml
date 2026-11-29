@@ -3,6 +3,13 @@ name: Release
 # Push a tag matching the workspace version (e.g. `v0.9.0` for version
 # 0.9.0) to build the `kulyrax` binary for each platform and attach it to a
 # GitHub release. Notes come from RELEASES/<tag>.md when that file exists.
+#
+# A tag with a "-" (v1.0.0-rc.1, v1.1.0-beta.2) is a pre-release: created with
+# --prerelease --latest=false, so the last full release stays Latest. A full
+# version (v1.0.0) is created --latest. If the release already exists (made
+# by hand first, e.g. to set its state before the builds finish), the assets
+# are uploaded to it with --clobber and its notes and state are left as they
+# are.
 on:
   push:
     tags: ["v*"]
@@ -126,10 +133,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          notes="RELEASES/${GITHUB_REF_NAME}.md"
-          if [ -f "$notes" ]; then
-            set -- --notes-file "$notes"
-          else
-            set -- --generate-notes
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "release $tag already exists: uploading the assets to it"
+            gh release upload "$tag" dist/* --clobber
+            exit 0
           fi
-          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "$GITHUB_REF_NAME" "$@"
+          case "$tag" in
+            *-*) state=(--prerelease --latest=false) ;;
+            *) state=(--latest) ;;
+          esac
+          notes="RELEASES/${tag}.md"
+          if [ -f "$notes" ]; then
+            body=(--notes-file "$notes")
+          else
+            body=(--generate-notes)
+          fi
+          echo "creating release $tag: ${state[*]}"
+          gh release create "$tag" dist/* --verify-tag --title "$tag" "${state[@]}" "${body[@]}"

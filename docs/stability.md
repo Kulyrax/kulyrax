@@ -57,9 +57,11 @@ outside semver: a tonic or prost upgrade may change it in any release. The
 frozen contract is the `.proto` (§4).
 
 **How it is checked.**
-- `cargo-semver-checks` runs on every pull request. It reports against the
-  last release, and becomes a required, strict check against `v1.0.0-rc.1`
-  once that is tagged.
+- `cargo-semver-checks` runs on every pull request against `v1.0.0-rc.1`, as
+  a required check (CI job "semver-checks against v1.0.0-rc.1"). It is
+  strict: it checks as for a minor release (`--release-type minor`), so any
+  breaking change to a public, non-hidden item fails it, whatever the version
+  number says. A deliberate break before 1.0.0 needs the owner's decision.
 - `buf breaking` checks the `.proto` against v1, and `deny_unknown_fields`
   holds the YAML.
 - The format versions of §5 are checked by a test per backend, and by the
