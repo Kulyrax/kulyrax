@@ -58,7 +58,7 @@ frozen contract is the `.proto` (§4).
 
 **How it is checked.**
 - `cargo-semver-checks` runs on every pull request against `v1.0.0-rc.1`, as
-  a required check (CI job "semver-checks against v1.0.0-rc.1"). It is
+  a required check (CI job "semver-checks"). It is
   strict: it checks as for a minor release (`--release-type minor`), so any
   breaking change to a public, non-hidden item fails it, whatever the version
   number says. A deliberate break before 1.0.0 needs the owner's decision.

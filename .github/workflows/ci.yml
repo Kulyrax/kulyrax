@@ -437,7 +437,7 @@ jobs:
   # The gRPC wire must not break (decision: proto v1 frozen, stability §4).
   # Compares proto/ with the v0.12.2 release. A required check.
   buf-breaking:
-    name: proto wire compatible with v0.12.2
+    name: buf breaking
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -456,8 +456,11 @@ jobs:
   # pre-release or major bump would otherwise allow it). A deliberate break
   # before 1.0.0 is the owner's decision. The full output is uploaded as the
   # `semver-report` artifact either way.
+  # The job names carry no version: they are what the ruleset requires, and
+  # moving a baseline must not rename a required check. The baselines live in
+  # the steps.
   semver-checks:
-    name: semver-checks against v1.0.0-rc.1
+    name: semver-checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
