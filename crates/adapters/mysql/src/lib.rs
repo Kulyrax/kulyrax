@@ -37,8 +37,8 @@ use serde_json::Value;
 
 use kulyrax_core::adapter::sql::adapter::SqlError;
 use kulyrax_core::adapter::sql::exec::{
-    self, GUARDS_COMPONENT, GUARDS_FORMAT, GuardCache, GuardRow, KnownGuards, Placeholders, SqlTxn,
-    SqlWrite, check_guards_format,
+    self, GUARDS_COMPONENT, GUARDS_FORMAT, GuardCache, GuardRow, KeyType, KnownGuards,
+    Placeholders, SqlPlan, SqlTxn, SqlWrite, check_guards_format,
 };
 use kulyrax_core::adapter::sql::runtime::SqlRuntimeBuilder;
 use kulyrax_core::adapter::{AdapterError, AdapterResult, GuardState, Prepared, StorageAdapter};
@@ -167,6 +167,9 @@ pub struct MySqlAdapter {
     /// Entities that can have guard lanes (see [`KnownGuards`]). Locked
     /// after `batch`.
     known: Mutex<KnownGuards>,
+    /// Each table's key-column types (see [`MySqlAdapter::key_types`]). A
+    /// table not found is not cached.
+    key_types: Mutex<HashMap<String, Arc<HashMap<String, KeyType>>>>,
     /// Set by `prepare` once the guard table exists.
     prepared: Prepared,
 }
@@ -210,6 +213,7 @@ impl MySqlAdapter {
             migration_policy,
             batch: Mutex::new(None),
             known: Mutex::default(),
+            key_types: Mutex::default(),
             prepared: Prepared::default(),
         }
     }
@@ -222,6 +226,111 @@ impl MySqlAdapter {
         self.pool
             .as_ref()
             .map_err(|e| AdapterError::WriteFailed(e.clone()))
+    }
+
+    /// `table`'s columns' key types, from `information_schema`: the integer
+    /// types (`tinyint` … `bigint`) are [`KeyType::Integer`], as MySQL stores
+    /// `"007"` and `7.0` there as `7`; the rest as sent. MySQL has no `uuid`
+    /// type. `db.table` is looked up in `db`, a bare name in `DATABASE()`.
+    fn key_types(
+        &self,
+        conn: &mut PooledConn,
+        table: &str,
+    ) -> Result<Arc<HashMap<String, KeyType>>, SqlError> {
+        if let Some(t) = self
+            .key_types
+            .lock()
+            .ok()
+            .and_then(|m| m.get(table).cloned())
+        {
+            return Ok(t);
+        }
+        let (schema, name) = match table.split_once('.') {
+            Some((s, n)) => (Some(s.to_string()), n.to_string()),
+            None => (None, table.to_string()),
+        };
+        let rows: Vec<(String, String)> = conn
+            .exec(
+                "SELECT COLUMN_NAME, DATA_TYPE FROM information_schema.COLUMNS \
+                 WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ?",
+                (schema, name),
+            )
+            .map_err(my_err)?;
+        let map: HashMap<String, KeyType> = rows
+            .into_iter()
+            .map(|(column, data_type)| {
+                let t = match data_type.to_ascii_lowercase().as_str() {
+                    "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" => {
+                        KeyType::Integer
+                    }
+                    _ => KeyType::AsSent,
+                };
+                (column, t)
+            })
+            .collect();
+        let map = Arc::new(map);
+        if !map.is_empty()
+            && let Ok(mut m) = self.key_types.lock()
+        {
+            m.insert(table.to_string(), Arc::clone(&map));
+        }
+        Ok(map)
+    }
+
+    fn key_types_for(
+        &self,
+        conn: &mut PooledConn,
+        table: &str,
+        columns: &[String],
+    ) -> Result<Vec<KeyType>, SqlError> {
+        let types = self.key_types(conn, table)?;
+        Ok(columns
+            .iter()
+            .map(|c| types.get(c).copied().unwrap_or(KeyType::AsSent))
+            .collect())
+    }
+
+    fn canonicalize(&self, conn: &mut PooledConn, plan: &mut SqlPlan) -> Result<(), SqlError> {
+        let types = self.key_types_for(conn, &plan.table, &plan.primary_key_columns)?;
+        plan.canonicalize_key(&types)
+    }
+
+    /// Refuse to start (exit 4) on a mapped table whose guard lanes hold a
+    /// key not in canonical form. MySQL filters with
+    /// [`exec::strict_key_pattern`] (`entity_key` is `utf8mb4_bin`, so the
+    /// match is case-sensitive), then checks each candidate exactly. MySQL
+    /// has no `kulyrax rebuild`, so the repair is to clear and replay.
+    fn check_lane_keys(&self, conn: &mut PooledConn) -> Result<(), SqlError> {
+        for (table, columns) in exec::mapped_keys(&self.builder) {
+            let types = self.key_types_for(conn, &table, &columns)?;
+            if types.iter().all(|t| *t == KeyType::AsSent) {
+                continue;
+            }
+            let pattern = exec::strict_key_pattern(&types);
+            let candidates: Vec<String> = conn
+                .exec(
+                    "SELECT entity_key FROM kulyrax_projection_state \
+                     WHERE target_table = ? AND entity_key NOT REGEXP ?",
+                    (&table, &pattern),
+                )
+                .map_err(my_err)?;
+            if let Some(key) = candidates
+                .iter()
+                .find(|k| !exec::is_canonical_key(k, &types))
+            {
+                return Err(exec::non_canonical_lanes(
+                    &format!("MySQL adapter {}", self.id),
+                    &table,
+                    key,
+                    &format!(
+                        "Rebuild it by hand (MySQL has no kulyrax rebuild): stop Kulyrax, empty \
+                         the table and DELETE FROM kulyrax_projection_state WHERE target_table = \
+                         '{table}', then replay the full history"
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -244,16 +353,34 @@ impl StorageAdapter for MySqlAdapter {
         // mapping that cannot be used is refused even without a server.
         exec::check_identifiers(&self.builder).map_err(AdapterError::from)?;
         let pool = self.pool()?;
+        let once = || -> Result<(), SqlError> {
+            let mut conn = pool.get_conn().map_err(my_err)?;
+            let (log_bin, format): (i64, String) = conn
+                .query_first("SELECT @@log_bin, @@SESSION.binlog_format")
+                .map_err(my_err)?
+                .unwrap_or((0, String::new()));
+            check_binlog_format(log_bin != 0, &format)?;
+            exec::ensure_schema(MySqlTxn::begin(&mut conn)?)?;
+            ensure_binary_keys(&mut conn)?;
+            self.check_lane_keys(&mut conn)
+        };
         self.prepared
             .prepare(|| {
-                let mut conn = pool.get_conn().map_err(my_err)?;
-                let (log_bin, format): (i64, String) = conn
-                    .query_first("SELECT @@log_bin, @@SESSION.binlog_format")
-                    .map_err(my_err)?
-                    .unwrap_or((0, String::new()));
-                check_binlog_format(log_bin != 0, &format)?;
-                exec::ensure_schema(MySqlTxn::begin(&mut conn)?)?;
-                ensure_binary_keys(&mut conn)
+                // Several processes starting at once on a new database can
+                // deadlock on the DDL's metadata locks (MySQL error 1213,
+                // SQLSTATE 40001, which MySQL says to retry). Every step is
+                // safe to run again: create-if-not-exists, insert-if-absent,
+                // and checks.
+                let mut attempt = 0u64;
+                loop {
+                    attempt += 1;
+                    match once() {
+                        Err(e) if attempt < PREPARE_ATTEMPTS && is_deadlock(&e) => {
+                            std::thread::sleep(std::time::Duration::from_millis(25 * attempt));
+                        }
+                        result => break result,
+                    }
+                }
             })
             .map_err(AdapterError::from)
     }
@@ -272,18 +399,21 @@ impl StorageAdapter for MySqlAdapter {
             .pool()?
             .get_conn()
             .map_err(|e| AdapterError::WriteFailed(e.to_string()))?;
-        // Events that fail to plan are left to `handle`, which reports them.
+        // Events that fail to plan, or whose key is not valid for its column,
+        // are left to `handle`, which reports them.
         let plans: Vec<_> = events
             .iter()
             .filter_map(|e| {
-                exec::plan_event(
+                let mut p = exec::plan_event(
                     &self.id,
                     &self.builder,
                     &self.upcasters,
                     self.migration_policy,
                     e,
                 )
-                .ok()
+                .ok()?;
+                self.canonicalize(&mut conn, &mut p.plan).ok()?;
+                Some(p)
             })
             .collect();
         let mut cache = GuardCache::default();
@@ -330,7 +460,7 @@ impl StorageAdapter for MySqlAdapter {
         if let Err(e) = self.prepared.require() {
             return self.failure(AdapterError::WriteFailed(e));
         }
-        let planned = match exec::plan_event(
+        let mut planned = match exec::plan_event(
             &self.id,
             &self.builder,
             &self.upcasters,
@@ -340,33 +470,45 @@ impl StorageAdapter for MySqlAdapter {
             Ok(p) => p,
             Err(result) => return result,
         };
+
+        let mut batch = match self.batch.lock() {
+            Ok(b) => b,
+            Err(_) => return self.failure(poisoned()),
+        };
+        let mut own_conn = None;
+        let conn = match batch.as_mut() {
+            Some(b) => &mut b.conn,
+            None => match self.pool().and_then(|p| {
+                p.get_conn()
+                    .map_err(|e| AdapterError::WriteFailed(e.to_string()))
+            }) {
+                Ok(c) => own_conn.insert(c),
+                Err(e) => return self.failure(e),
+            },
+        };
+        // The key in canonical form before anything reads or notes its lane.
+        if let Err(e) = self.canonicalize(conn, &mut planned.plan) {
+            return self.failure(e.into());
+        }
         // Before any write: this entity may have guard lanes from now on.
         match self.known.lock() {
             Ok(mut known) => known.note(&planned.plan.table, &planned.plan.entity_key),
             Err(_) => return self.failure(poisoned()),
         }
 
-        let mut batch = match self.batch.lock() {
-            Ok(b) => b,
-            Err(_) => return self.failure(poisoned()),
-        };
-        let outcome = match batch.as_mut() {
-            Some(b) => exec::project_in(
+        let outcome = match (batch.as_mut(), own_conn.as_mut()) {
+            (Some(b), _) => exec::project_in(
                 &mut MySqlTxn::joined(&mut b.conn),
                 &planned.plan,
                 event,
                 &mut b.cache,
             ),
-            None => {
-                let mut conn = match self.pool().and_then(|p| {
-                    p.get_conn()
-                        .map_err(|e| AdapterError::WriteFailed(e.to_string()))
-                }) {
-                    Ok(c) => c,
-                    Err(e) => return self.failure(e),
-                };
-                MySqlTxn::begin(&mut conn).and_then(|txn| exec::project(txn, &planned.plan, event))
+            (None, Some(conn)) => {
+                MySqlTxn::begin(conn).and_then(|txn| exec::project(txn, &planned.plan, event))
             }
+            (None, None) => Err(SqlError::ExecutionFailed(
+                "no connection for the event".to_string(),
+            )),
         };
         exec::outcome_result(&self.id, &planned, outcome)
     }
@@ -411,6 +553,14 @@ impl Drop for MySqlTxn<'_> {
 
 fn my_err(e: mysql::Error) -> SqlError {
     SqlError::ExecutionFailed(e.to_string())
+}
+
+/// How many times `prepare` runs its steps when they deadlock.
+const PREPARE_ATTEMPTS: u64 = 5;
+
+/// A MySQL deadlock (error 1213, SQLSTATE 40001), as [`my_err`] prints it.
+fn is_deadlock(e: &SqlError) -> bool {
+    matches!(e, SqlError::ExecutionFailed(m) if m.contains("ERROR 1213 (40001)"))
 }
 
 /// Columns of the guard table's primary key.
@@ -773,6 +923,21 @@ impl SqlTxn for MySqlTxn<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The text a deadlock reached `prepare` with, in a concurrent-start
+    /// test run (task 2026-11-30-canonical-keys).
+    #[test]
+    fn a_deadlock_is_recognised_for_a_retry() {
+        let seen = SqlError::ExecutionFailed(
+            "MySqlError { ERROR 1213 (40001): Deadlock found when trying to get lock; try \
+             restarting transaction }"
+                .to_string(),
+        );
+        assert!(is_deadlock(&seen));
+        assert!(!is_deadlock(&SqlError::ExecutionFailed(
+            "MySqlError { ERROR 1146 (42S02): Table 'x' doesn't exist }".to_string()
+        )));
+    }
 
     #[test]
     fn statement_binlog_is_rejected_only_when_the_binlog_is_on() {
