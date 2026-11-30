@@ -1,0 +1,169 @@
+//! Keys in canonical form (rc.2, the owner's "keys compare as sent"): an
+//! integer key sent as `"7"` once and `7` another time is one row to SQLite
+//! (integer affinity) and must be one guard lane, so an older event in one
+//! spelling after a newer one in the other is stale.
+//!
+//! A database whose guard lanes hold keys as an earlier version wrote them
+//! (not canonical) is refused at start (a format refusal, exit 4), naming
+//! the table and the repair; Kulyrax does not re-key it silently.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use kulyrax_core::adapter::sql::mapping::SqlMapping;
+use kulyrax_core::adapter::sql::runtime::SqlRuntimeBuilder;
+use kulyrax_core::adapter::sql::sqlite::SqliteAdapter;
+use kulyrax_core::adapter::{AdapterError, StorageAdapter};
+use kulyrax_core::event::Event;
+use kulyrax_core::runtime::config::MigrationPolicy;
+use kulyrax_core::upcast::UpcasterRegistry;
+
+fn adapter(db: &Path) -> SqliteAdapter {
+    let m: SqlMapping = kulyrax_core::yaml::from_str(
+        "event: Set\ntable: t\nprimary_key: id\nversion: 1\non_existing: replace\ncolumns:\n  id: payload.id\n  v: payload.v\n",
+    )
+    .expect("mapping");
+    SqliteAdapter::new(
+        "sql".into(),
+        db.to_string_lossy().to_string(),
+        10,
+        SqlRuntimeBuilder::new(HashMap::from([("Set".to_string(), m)])),
+        Arc::new(UpcasterRegistry::new()),
+        MigrationPolicy::default(),
+    )
+}
+
+fn db_with_table(dir: &Path) -> std::path::PathBuf {
+    let db = dir.join("app.db");
+    rusqlite::Connection::open(&db)
+        .and_then(|c| c.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"))
+        .expect("create table");
+    db
+}
+
+fn set(seq: u64, id: serde_json::Value, v: &str) -> Event {
+    Event::new(
+        format!("e{seq}"),
+        "Set",
+        seq,
+        serde_json::json!({ "id": id, "v": v }).to_string(),
+    )
+}
+
+fn rows(db: &Path) -> Vec<(i64, String)> {
+    let c = rusqlite::Connection::open(db).expect("open");
+    let mut s = c
+        .prepare("SELECT id, v FROM t ORDER BY id")
+        .expect("prepare");
+    s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
+/// The newer event spells the key `"7"`, the older one `7` (and `"007"`, `7.0`):
+/// the older ones are stale, one event at a time and batched.
+#[test]
+fn an_integer_key_in_another_spelling_is_the_same_entity() {
+    for batched in [false, true] {
+        for older_id in [
+            serde_json::json!(7),
+            serde_json::json!("007"),
+            serde_json::json!(7.0),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db = db_with_table(dir.path());
+            let a = adapter(&db);
+            a.prepare().expect("prepare");
+            let events = [
+                set(5, serde_json::json!("7"), "newer"),
+                set(3, older_id.clone(), "older"),
+            ];
+            let outcomes: Vec<String> = if batched {
+                let refs: Vec<&Event> = events.iter().collect();
+                a.begin_batch(&refs).expect("begin");
+                let o = events
+                    .iter()
+                    .map(|e| format!("{:?}", a.handle(e).outcome))
+                    .collect();
+                a.commit_batch().expect("commit");
+                o
+            } else {
+                events
+                    .iter()
+                    .map(|e| format!("{:?}", a.handle(e).outcome))
+                    .collect()
+            };
+            assert_eq!(
+                outcomes,
+                ["Created", "Skipped(StaleSequence)"],
+                "batched {batched}, older id {older_id}"
+            );
+            assert_eq!(
+                rows(&db),
+                vec![(7, "newer".to_string())],
+                "batched {batched}, {older_id}"
+            );
+        }
+    }
+}
+
+/// A guard lane keyed as sent (`["7"]`, as rc.1 and earlier wrote it for an
+/// event that sent `"7"`) is refused at start, naming the table, the key and
+/// the repair. Nothing is re-keyed.
+#[test]
+fn a_lane_keyed_as_sent_is_refused_at_start() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = db_with_table(dir.path());
+    adapter(&db)
+        .prepare()
+        .expect("first start creates the guard table");
+    rusqlite::Connection::open(&db)
+        .and_then(|c| {
+            c.execute_batch(
+                "INSERT INTO kulyrax_projection_state \
+                 (target_table, entity_key, facet, last_sequence, last_event_id, deleted, permanent, processed_at) \
+                 VALUES ('t', '[\"7\"]', '', 5, 'e5', 0, 0, '2026-11-30T00:00:00Z')",
+            )
+        })
+        .expect("lane");
+    let err = adapter(&db).prepare().expect_err("refused");
+    assert!(matches!(err, AdapterError::Format(_)), "{err:?}");
+    let msg = err.to_string();
+    for want in ["table t", "[\"7\"]", "kulyrax rebuild"] {
+        assert!(msg.contains(want), "{want}: {msg}");
+    }
+    let lanes: i64 = rusqlite::Connection::open(&db)
+        .and_then(|c| {
+            c.query_row(
+                "SELECT count(*) FROM kulyrax_projection_state WHERE entity_key = '[\"7\"]'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .expect("count");
+    assert_eq!(lanes, 1, "the lane is left as it is");
+}
+
+/// A text key is compared as sent: `"7"` and `7` in a TEXT column are two
+/// rows to SQLite, so two entities.
+#[test]
+fn a_text_key_is_compared_as_sent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("app.db");
+    rusqlite::Connection::open(&db)
+        .and_then(|c| c.execute_batch("CREATE TABLE t (id TEXT PRIMARY KEY, v TEXT)"))
+        .expect("create table");
+    let a = adapter(&db);
+    a.prepare().expect("prepare");
+    let o1 = format!(
+        "{:?}",
+        a.handle(&set(5, serde_json::json!("A"), "x")).outcome
+    );
+    let o2 = format!(
+        "{:?}",
+        a.handle(&set(3, serde_json::json!("a"), "y")).outcome
+    );
+    assert_eq!((o1.as_str(), o2.as_str()), ("Created", "Created"));
+}

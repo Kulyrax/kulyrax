@@ -603,3 +603,94 @@ fn primary_keys_of_cast_types() -> R {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     Ok(())
 }
+
+/// Keys in canonical form (rc.2): the newer event spells the uuid key in
+/// upper case, the older one in lower case (or braced, or without hyphens).
+/// One row to Postgres, so one guard lane: the older event is stale, one
+/// event at a time and batched. Before rc.2 it was applied over the newer.
+#[test]
+fn a_uuid_key_in_another_spelling_is_the_same_entity() -> R {
+    let Some(base) = base() else {
+        eprintln!("SKIP: KULYRAX_PG_URL not set");
+        return Ok(());
+    };
+    let upper = U1.to_ascii_uppercase();
+    let braced = format!("{{{U1}}}");
+    let simple = U1.replace('-', "");
+    let mut wrong = Vec::new();
+    for path in [Path::OneAtATime, Path::Batched] {
+        for older in [U1, braced.as_str(), simple.as_str()] {
+            let (s, url) = schema(&base, ITEMS_DDL)?;
+            let a = adapter(&url, items_mappings());
+            a.prepare()?;
+            let outcomes = send(
+                &a,
+                path,
+                &[vec![
+                    set(5, &upper, O1, "newer"),
+                    set(3, older, O2, "older"),
+                ]],
+            );
+            let rows = items(&url)?;
+            let want_rows = vec![(U1.to_string(), O1.to_string(), "newer".to_string())];
+            if outcomes.first().map(|o| o.ends_with("Created")) != Some(true)
+                || outcomes
+                    .get(1)
+                    .map(|o| o.ends_with("Skipped(StaleSequence)"))
+                    != Some(true)
+                || outcomes.len() != 2
+                || rows != want_rows
+            {
+                wrong.push(format!(
+                    "{path:?}, older {older}: outcomes {outcomes:?}; rows {rows:?}"
+                ));
+            }
+            drop(a);
+            drop_schema(&base, &s)?;
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// A guard lane whose uuid key is not in canonical form (as rc.1 and
+/// earlier kept keys: as sent) is refused at start, naming the table, the
+/// key and the repair; the lane is left as it is.
+#[test]
+fn a_uuid_lane_keyed_as_sent_is_refused_at_start() -> R {
+    let Some(base) = base() else {
+        eprintln!("SKIP: KULYRAX_PG_URL not set");
+        return Ok(());
+    };
+    let (s, url) = schema(&base, ITEMS_DDL)?;
+    adapter(&url, items_mappings()).prepare()?;
+    let key = format!("[\"{}\"]", U1.to_ascii_uppercase());
+    let mut c = postgres::Client::connect(&url, postgres::NoTls)?;
+    c.execute(
+        "INSERT INTO kulyrax_projection_state \
+         (target_table, entity_key, facet, last_sequence, last_event_id, deleted, permanent) \
+         VALUES ('items', $1, '', 5, 'e5', false, false)",
+        &[&key],
+    )?;
+    let err = adapter(&url, items_mappings()).prepare().err().map(|e| {
+        (
+            matches!(e, kulyrax_core::adapter::AdapterError::Format(_)),
+            e.to_string(),
+        )
+    });
+    let lanes: i64 = c
+        .query_one(
+            "SELECT count(*) FROM kulyrax_projection_state WHERE entity_key = $1",
+            &[&key],
+        )?
+        .get(0);
+    drop(c);
+    drop_schema(&base, &s)?;
+    let (is_format, msg) = err.ok_or("prepare did not refuse")?;
+    assert!(is_format, "{msg}");
+    for want in ["table items", key.as_str(), "kulyrax rebuild"] {
+        assert!(msg.contains(want), "{want}: {msg}");
+    }
+    assert_eq!(lanes, 1, "the lane is left as it is");
+    Ok(())
+}
