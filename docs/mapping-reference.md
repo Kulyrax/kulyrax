@@ -155,14 +155,21 @@ The row itself is written from the values as sent; the database reads them
 into the same row.
 
 **Lanes from earlier versions.** Before 1.0.0-rc.2, keys were kept as sent.
-At start, the SQLite, Postgres and MySQL backends look for a lane of a mapped
-table whose key is not in canonical form. If they find one, the start is
-refused (exit 4), naming the table and one such key: re-keying it could merge
-two lanes, or keep the wrong one. Rebuild the table from the full history
-(`kulyrax rebuild`, SQLite and Postgres). MySQL has no rebuild: empty the
-table, delete its lanes
-(`DELETE FROM kulyrax_projection_state WHERE target_table = '<table>'`) and
-replay the history.
+At start, the SQLite, Postgres and MySQL backends look for lanes of a mapped
+table whose key is not in canonical form.
+
+- **No collisions:** if no two of them are one key in canonical form (and
+  none is already stored under its canonical key), they are re-keyed in
+  place, in one transaction per table, keeping their sequences. Each change
+  is logged on standard error:
+  `kulyrax: <backend> adapter <id>: table <table>: guard lane key <old> -> <new> (canonical form)`.
+- **Collisions:** otherwise the start is refused (exit 4), naming the table
+  and each pair of colliding keys, and nothing changes. Merging two lanes
+  would keep one sequence and lose the other. Rebuild the table from the
+  full history (`kulyrax rebuild`, SQLite and Postgres). MySQL has no
+  rebuild: empty the table, delete its lanes
+  (`DELETE FROM kulyrax_projection_state WHERE target_table = '<table>'`)
+  and replay the history.
 
 ## Document (`mappings/document/`)
 

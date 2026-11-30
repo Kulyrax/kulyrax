@@ -295,11 +295,14 @@ impl MySqlAdapter {
         plan.canonicalize_key(&types)
     }
 
-    /// Refuse to start (exit 4) on a mapped table whose guard lanes hold a
-    /// key not in canonical form. MySQL filters with
+    /// Make every mapped table's guard lanes canonical at start: lanes an
+    /// earlier version keyed as sent are re-keyed in place, in one
+    /// transaction per table, each change logged, when no two of them are
+    /// one lane in canonical form ([`exec::rekey_plan`]); otherwise the start
+    /// is refused (exit 4), naming the keys. MySQL filters with
     /// [`exec::strict_key_pattern`] (`entity_key` is `utf8mb4_bin`, so the
-    /// match is case-sensitive), then checks each candidate exactly. MySQL
-    /// has no `kulyrax rebuild`, so the repair is to clear and replay.
+    /// match is case-sensitive). MySQL has no `kulyrax rebuild`, so the
+    /// refusal's repair is to empty the table and replay.
     fn check_lane_keys(&self, conn: &mut PooledConn) -> Result<(), SqlError> {
         for (table, columns) in exec::mapped_keys(&self.builder) {
             let types = self.key_types_for(conn, &table, &columns)?;
@@ -307,28 +310,83 @@ impl MySqlAdapter {
                 continue;
             }
             let pattern = exec::strict_key_pattern(&types);
-            let candidates: Vec<String> = conn
-                .exec(
-                    "SELECT entity_key FROM kulyrax_projection_state \
-                     WHERE target_table = ? AND entity_key NOT REGEXP ?",
-                    (&table, &pattern),
-                )
-                .map_err(my_err)?;
-            if let Some(key) = candidates
-                .iter()
-                .find(|k| !exec::is_canonical_key(k, &types))
-            {
-                return Err(exec::non_canonical_lanes(
-                    &format!("MySQL adapter {}", self.id),
-                    &table,
-                    key,
-                    &format!(
-                        "Rebuild it by hand (MySQL has no kulyrax rebuild): stop Kulyrax, empty \
-                         the table and DELETE FROM kulyrax_projection_state WHERE target_table = \
-                         '{table}', then replay the full history"
-                    ),
-                ));
+            let read_candidates =
+                |c: &mut PooledConn, lock: &str| -> Result<Vec<(String, String)>, SqlError> {
+                    let rows: Vec<(String, String)> = c
+                        .exec(
+                            format!(
+                                "SELECT entity_key, facet FROM kulyrax_projection_state \
+                                 WHERE target_table = ? AND entity_key NOT REGEXP ?{lock}"
+                            ),
+                            (&table, &pattern),
+                        )
+                        .map_err(my_err)?;
+                    Ok(rows
+                        .into_iter()
+                        .filter(|(k, _)| !exec::is_canonical_key(k, &types))
+                        .collect())
+                };
+            if read_candidates(conn, "")?.is_empty() {
+                continue;
             }
+            conn.query_drop("START TRANSACTION").map_err(my_err)?;
+            let result = (|| -> Result<(), SqlError> {
+                // Read again with the rows locked, so nothing changes between
+                // the reads and the updates.
+                let non_canonical = read_candidates(conn, " FOR UPDATE")?;
+                let targets: Vec<String> = non_canonical
+                    .iter()
+                    .filter_map(|(k, _)| exec::canonical_key(k, &types))
+                    .collect();
+                let mut existing = std::collections::BTreeSet::new();
+                for target in &targets {
+                    let facets: Vec<String> = conn
+                        .exec(
+                            "SELECT facet FROM kulyrax_projection_state \
+                             WHERE target_table = ? AND entity_key = ? FOR UPDATE",
+                            (&table, target),
+                        )
+                        .map_err(my_err)?;
+                    for facet in facets {
+                        existing.insert((target.clone(), facet));
+                    }
+                }
+                let moves =
+                    exec::rekey_plan(&non_canonical, &existing, &types).map_err(|collisions| {
+                        exec::colliding_lanes(
+                            &format!("MySQL adapter {}", self.id),
+                            &table,
+                            &collisions,
+                            &format!(
+                                "Rebuild it by hand (MySQL has no kulyrax rebuild): stop \
+                                 Kulyrax, empty the table and DELETE FROM \
+                                 kulyrax_projection_state WHERE target_table = '{table}', then \
+                                 replay the full history"
+                            ),
+                        )
+                    })?;
+                for (old, new) in &moves {
+                    conn.exec_drop(
+                        "UPDATE kulyrax_projection_state SET entity_key = ? \
+                         WHERE target_table = ? AND entity_key = ?",
+                        (new, &table, old),
+                    )
+                    .map_err(my_err)?;
+                }
+                conn.query_drop("COMMIT").map_err(my_err)?;
+                for (old, new) in &moves {
+                    eprintln!(
+                        "kulyrax: mysql adapter {}: table {table}: guard lane key {old} -> {new} \
+                         (canonical form)",
+                        self.id
+                    );
+                }
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = conn.query_drop("ROLLBACK");
+            }
+            result?;
         }
         Ok(())
     }
@@ -370,13 +428,20 @@ impl StorageAdapter for MySqlAdapter {
                 // deadlock on the DDL's metadata locks (MySQL error 1213,
                 // SQLSTATE 40001, which MySQL says to retry). Every step is
                 // safe to run again: create-if-not-exists, insert-if-absent,
-                // and checks.
-                let mut attempt = 0u64;
+                // and checks, re-keying included (one transaction per table).
+                let mut attempt = 1u32;
                 loop {
-                    attempt += 1;
                     match once() {
                         Err(e) if attempt < PREPARE_ATTEMPTS && is_deadlock(&e) => {
-                            std::thread::sleep(std::time::Duration::from_millis(25 * attempt));
+                            let wait = retry_backoff(attempt);
+                            eprintln!(
+                                "kulyrax: mysql adapter {}: start-up deadlocked (attempt {attempt} \
+                                 of {PREPARE_ATTEMPTS}); retrying in {} ms: {e}",
+                                self.id,
+                                wait.as_millis()
+                            );
+                            std::thread::sleep(wait);
+                            attempt += 1;
                         }
                         result => break result,
                     }
@@ -556,7 +621,13 @@ fn my_err(e: mysql::Error) -> SqlError {
 }
 
 /// How many times `prepare` runs its steps when they deadlock.
-const PREPARE_ATTEMPTS: u64 = 5;
+const PREPARE_ATTEMPTS: u32 = 5;
+
+/// The wait after failed attempt `attempt` (1-based): 100 ms, doubling
+/// (100, 200, 400, 800).
+fn retry_backoff(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_millis(100u64 << (attempt.saturating_sub(1)).min(10))
+}
 
 /// A MySQL deadlock (error 1213, SQLSTATE 40001), as [`my_err`] prints it.
 fn is_deadlock(e: &SqlError) -> bool {
@@ -923,6 +994,14 @@ impl SqlTxn for MySqlTxn<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_back_off_by_doubling_from_100_ms() {
+        let waits: Vec<u128> = (1..PREPARE_ATTEMPTS)
+            .map(|a| retry_backoff(a).as_millis())
+            .collect();
+        assert_eq!(waits, [100, 200, 400, 800]);
+    }
 
     /// The text a deadlock reached `prepare` with, in a concurrent-start
     /// test run (task 2026-11-30-canonical-keys).

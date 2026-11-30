@@ -416,12 +416,10 @@ fn exit_4_when_a_batch_log_is_not_this_versions() {
     }
 }
 
-/// rc.2, keys in canonical form: a guard lane keyed as an earlier version
-/// kept it (as sent, `["8"]` for an INTEGER key) makes the start refuse
-/// (exit 4), naming the table and `kulyrax rebuild`; the rebuild from the
-/// history replaces the lanes, and the next start runs.
-#[test]
-fn exit_4_on_lanes_keyed_as_sent_until_rebuilt() {
+/// The project for the canonical-key tests: SQLite, an INTEGER key `nums.id`,
+/// one event that sends the key as the string `"7"`, already run once (so
+/// the guard holds the canonical lane `[7]`).
+fn nums_project() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     let p = dir.path();
     write(
@@ -442,18 +440,53 @@ fn exit_4_on_lanes_keyed_as_sent_until_rebuilt() {
         .and_then(|c| c.execute_batch("CREATE TABLE nums (id INTEGER PRIMARY KEY, name TEXT)"))
         .expect("create the table");
     assert_code(kulyrax(p, RUN_ONCE), 0);
+    dir
+}
 
+/// A guard lane as an earlier version kept it: keyed as sent.
+fn insert_nums_lane(p: &Path, key: &str) {
     rusqlite::Connection::open(p.join("app.db"))
         .and_then(|c| {
-            c.execute_batch(
+            c.execute(
                 "INSERT INTO kulyrax_projection_state \
                  (target_table, entity_key, facet, last_sequence, last_event_id, deleted, permanent, processed_at) \
-                 VALUES ('nums', '[\"8\"]', '', 1, 'old', 0, 0, '2026-11-30T00:00:00Z')",
+                 VALUES ('nums', ?1, '', 1, 'old', 0, 0, '2026-11-30T00:00:00Z')",
+                [key],
             )
         })
         .expect("a lane keyed as sent");
+}
+
+/// rc.2, keys in canonical form: a lane keyed as sent (`["8"]`) that is no
+/// other lane's canonical key is re-keyed at start (`[8]`), and the change
+/// is logged; the run goes on (exit 0).
+#[test]
+fn a_lane_keyed_as_sent_is_rekeyed_and_logged() {
+    let dir = nums_project();
+    let p = dir.path();
+    insert_nums_lane(p, "[\"8\"]");
+    let got = kulyrax(p, RUN_ONCE);
+    assert!(
+        got.1
+            .contains("sqlite adapter sql: table nums: guard lane key [\"8\"] -> [8]"),
+        "{}",
+        got.1
+    );
+    assert_code(got, 0);
+}
+
+/// rc.2: a lane keyed as sent (`["7"]`) whose canonical key already has a
+/// lane (`[7]`) makes the start refuse (exit 4), naming the table, both keys
+/// and `kulyrax rebuild`; the rebuild from the history replaces the lanes,
+/// and the next start runs.
+#[test]
+fn exit_4_on_colliding_lanes_until_rebuilt() {
+    let dir = nums_project();
+    let p = dir.path();
+    insert_nums_lane(p, "[\"7\"]");
     let got = kulyrax(p, RUN_ONCE);
     assert!(got.1.contains("table nums"), "{}", got.1);
+    assert!(got.1.contains("[\"7\"] and [7]"), "{}", got.1);
     assert!(got.1.contains("kulyrax rebuild"), "{}", got.1);
     assert_code(got, 4);
 

@@ -367,11 +367,12 @@ impl PostgresAdapter {
         Ok(arc)
     }
 
-    /// Refuse to start (exit 4) on a mapped table whose guard lanes hold a
-    /// key not in canonical form for its key columns' types (written as sent
-    /// by an earlier version). Postgres filters with
-    /// [`exec::strict_key_pattern`], so only candidates are read, each then
-    /// checked exactly.
+    /// Make every mapped table's guard lanes canonical at start: lanes an
+    /// earlier version keyed as sent are re-keyed in place, in one
+    /// transaction per table, each change logged, when no two of them are
+    /// one lane in canonical form ([`exec::rekey_plan`]); otherwise the start
+    /// is refused (exit 4), naming the keys. Postgres filters with
+    /// [`exec::strict_key_pattern`], so only candidates are read.
     fn check_lane_keys(&self, client: &mut postgres::Client) -> Result<(), SqlError> {
         for (table, columns) in exec::mapped_keys(&self.builder) {
             let col_types = self.column_types(client, &table)?;
@@ -380,28 +381,83 @@ impl PostgresAdapter {
                 continue;
             }
             let pattern = exec::strict_key_pattern(&types);
-            let rows = client
-                .query(
-                    "SELECT entity_key FROM kulyrax_projection_state \
+            let read_candidates =
+                |c: &mut postgres::Client| -> Result<Vec<(String, String)>, SqlError> {
+                    Ok(c.query(
+                        "SELECT entity_key, facet FROM kulyrax_projection_state \
                      WHERE target_table = $1 AND entity_key !~ $2",
-                    &[&table, &pattern],
-                )
-                .map_err(pg_err)?;
-            for row in rows {
-                let key: String = row.get(0);
-                if !exec::is_canonical_key(&key, &types) {
-                    return Err(exec::non_canonical_lanes(
-                        &format!("Postgres adapter {}", self.id),
-                        &table,
-                        &key,
-                        &format!(
-                            "Rebuild the table from the full history: kulyrax rebuild --adapter {} \
-                             --events <the history> (with --config and --mappings)",
-                            self.id
-                        ),
-                    ));
-                }
+                        &[&table, &pattern],
+                    )
+                    .map_err(pg_err)?
+                    .iter()
+                    .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+                    .filter(|(k, _)| !exec::is_canonical_key(k, &types))
+                    .collect())
+                };
+            if read_candidates(client)?.is_empty() {
+                continue;
             }
+            // Read again under a lock that lets readers in but no other
+            // writer of guard lanes, so nothing changes between the reads
+            // and the updates.
+            client.batch_execute("BEGIN").map_err(pg_err)?;
+            let result = (|| -> Result<(), SqlError> {
+                client
+                    .batch_execute(
+                        "LOCK TABLE kulyrax_projection_state IN SHARE ROW EXCLUSIVE MODE",
+                    )
+                    .map_err(pg_err)?;
+                let non_canonical = read_candidates(client)?;
+                let targets: Vec<String> = non_canonical
+                    .iter()
+                    .filter_map(|(k, _)| exec::canonical_key(k, &types))
+                    .collect();
+                let existing: std::collections::BTreeSet<(String, String)> = client
+                    .query(
+                        "SELECT entity_key, facet FROM kulyrax_projection_state \
+                         WHERE target_table = $1 AND entity_key = ANY($2)",
+                        &[&table, &targets],
+                    )
+                    .map_err(pg_err)?
+                    .iter()
+                    .map(|r| (r.get(0), r.get(1)))
+                    .collect();
+                let moves =
+                    exec::rekey_plan(&non_canonical, &existing, &types).map_err(|collisions| {
+                        exec::colliding_lanes(
+                            &format!("Postgres adapter {}", self.id),
+                            &table,
+                            &collisions,
+                            &format!(
+                                "Rebuild the table from the full history: kulyrax rebuild \
+                                 --adapter {} --events <the history> (with --config and --mappings)",
+                                self.id
+                            ),
+                        )
+                    })?;
+                for (old, new) in &moves {
+                    client
+                        .execute(
+                            "UPDATE kulyrax_projection_state SET entity_key = $3 \
+                             WHERE target_table = $1 AND entity_key = $2",
+                            &[&table, old, new],
+                        )
+                        .map_err(pg_err)?;
+                }
+                client.batch_execute("COMMIT").map_err(pg_err)?;
+                for (old, new) in &moves {
+                    eprintln!(
+                        "kulyrax: postgres adapter {}: table {table}: guard lane key {old} -> \
+                         {new} (canonical form)",
+                        self.id
+                    );
+                }
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = client.batch_execute("ROLLBACK");
+            }
+            result?;
         }
         Ok(())
     }

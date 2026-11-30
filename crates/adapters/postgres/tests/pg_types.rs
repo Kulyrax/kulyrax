@@ -653,44 +653,93 @@ fn a_uuid_key_in_another_spelling_is_the_same_entity() -> R {
     Ok(())
 }
 
-/// A guard lane whose uuid key is not in canonical form (as rc.1 and
-/// earlier kept keys: as sent) is refused at start, naming the table, the
-/// key and the repair; the lane is left as it is.
+fn insert_item_lane(url: &str, key: &str, seq: i64) -> R {
+    postgres::Client::connect(url, postgres::NoTls)?.execute(
+        "INSERT INTO kulyrax_projection_state \
+         (target_table, entity_key, facet, last_sequence, last_event_id, deleted, permanent) \
+         VALUES ('items', $1, '', $2, 'old', false, false)",
+        &[&key, &seq],
+    )?;
+    Ok(())
+}
+
+/// `(entity_key, last_sequence)` of every `items` lane, sorted byte-wise
+/// (Postgres's `ORDER BY` would sort by the database's collation).
+fn item_lanes(url: &str) -> Result<Vec<(String, i64)>, E> {
+    let mut lanes: Vec<(String, i64)> = postgres::Client::connect(url, postgres::NoTls)?
+        .query(
+            "SELECT entity_key, last_sequence FROM kulyrax_projection_state \
+             WHERE target_table = 'items'",
+            &[],
+        )?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    lanes.sort();
+    Ok(lanes)
+}
+
+/// Lanes whose uuid key is not in canonical form (an upper-case one, a
+/// braced one), none another's canonical key, are re-keyed in place at
+/// start, keeping their sequences; an older event is then stale.
 #[test]
-fn a_uuid_lane_keyed_as_sent_is_refused_at_start() -> R {
+fn uuid_lanes_keyed_as_sent_are_rekeyed_at_start() -> R {
     let Some(base) = base() else {
         eprintln!("SKIP: KULYRAX_PG_URL not set");
         return Ok(());
     };
     let (s, url) = schema(&base, ITEMS_DDL)?;
     adapter(&url, items_mappings()).prepare()?;
-    let key = format!("[\"{}\"]", U1.to_ascii_uppercase());
-    let mut c = postgres::Client::connect(&url, postgres::NoTls)?;
-    c.execute(
-        "INSERT INTO kulyrax_projection_state \
-         (target_table, entity_key, facet, last_sequence, last_event_id, deleted, permanent) \
-         VALUES ('items', $1, '', 5, 'e5', false, false)",
-        &[&key],
-    )?;
+    insert_item_lane(&url, &format!("[\"{}\"]", U1.to_ascii_uppercase()), 5)?;
+    insert_item_lane(&url, &format!("[\"{{{U2}}}\"]"), 6)?;
+    let a = adapter(&url, items_mappings());
+    let prepared = a.prepare().map_err(|e| e.to_string());
+    let lanes = item_lanes(&url)?;
+    let older = format!("{:?}", a.handle(&set(3, U1, O1, "older")).outcome);
+    drop(a);
+    drop_schema(&base, &s)?;
+    prepared?;
+    let mut want = vec![(format!("[\"{U1}\"]"), 5), (format!("[\"{U2}\"]"), 6)];
+    want.sort();
+    assert_eq!(lanes, want);
+    assert_eq!(older, "Skipped(StaleSequence)");
+    Ok(())
+}
+
+/// Two lanes that are one uuid in canonical form (upper case and lower
+/// case) are refused at start, naming the table, both keys and the repair;
+/// no lane changes.
+#[test]
+fn colliding_uuid_lanes_are_refused_at_start() -> R {
+    let Some(base) = base() else {
+        eprintln!("SKIP: KULYRAX_PG_URL not set");
+        return Ok(());
+    };
+    let (s, url) = schema(&base, ITEMS_DDL)?;
+    adapter(&url, items_mappings()).prepare()?;
+    let upper = format!("[\"{}\"]", U1.to_ascii_uppercase());
+    let lower = format!("[\"{U1}\"]");
+    insert_item_lane(&url, &upper, 5)?;
+    insert_item_lane(&url, &lower, 3)?;
     let err = adapter(&url, items_mappings()).prepare().err().map(|e| {
         (
             matches!(e, kulyrax_core::adapter::AdapterError::Format(_)),
             e.to_string(),
         )
     });
-    let lanes: i64 = c
-        .query_one(
-            "SELECT count(*) FROM kulyrax_projection_state WHERE entity_key = $1",
-            &[&key],
-        )?
-        .get(0);
-    drop(c);
+    let lanes = item_lanes(&url)?;
     drop_schema(&base, &s)?;
     let (is_format, msg) = err.ok_or("prepare did not refuse")?;
     assert!(is_format, "{msg}");
-    for want in ["table items", key.as_str(), "kulyrax rebuild"] {
-        assert!(msg.contains(want), "{want}: {msg}");
+    for want in [
+        "table items".to_string(),
+        format!("{upper} and {lower}"),
+        "kulyrax rebuild".to_string(),
+    ] {
+        assert!(msg.contains(&want), "{want}: {msg}");
     }
-    assert_eq!(lanes, 1, "the lane is left as it is");
+    let mut want = vec![(upper, 5), (lower, 3)];
+    want.sort();
+    assert_eq!(lanes, want, "nothing changed");
     Ok(())
 }
