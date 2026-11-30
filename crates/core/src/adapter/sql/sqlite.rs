@@ -7,8 +7,8 @@ use crate::rebuild::SHADOW_SUFFIX;
 use crate::{
     adapter::sql::adapter::SqlError,
     adapter::sql::exec::{
-        self, GuardCache, GuardFingerprint, GuardRow, KnownGuards, Placeholders, ShadowTable,
-        SqlTxn, SqlWrite,
+        self, GuardCache, GuardFingerprint, GuardRow, KeyType, KnownGuards, Placeholders,
+        ShadowTable, SqlPlan, SqlTxn, SqlWrite,
     },
     adapter::sql::runtime::SqlRuntimeBuilder,
     adapter::{AdapterError, AdapterResult, GuardState, Prepared, StorageAdapter},
@@ -37,6 +37,9 @@ pub struct SqliteAdapter {
     batch: Mutex<Option<GuardCache>>,
     /// Entities that can have guard lanes (see [`KnownGuards`]). Locked last.
     known: Mutex<KnownGuards>,
+    /// Each table's key-column types, from its declared types (see
+    /// [`SqliteAdapter::key_types`]). A table not found is not cached.
+    key_types: Mutex<HashMap<String, Arc<HashMap<String, KeyType>>>>,
     /// Set by `prepare` once the guard table exists.
     prepared: Prepared,
 }
@@ -159,12 +162,113 @@ impl SqliteAdapter {
             conn: Mutex::new(None),
             batch: Mutex::new(None),
             known: Mutex::default(),
+            key_types: Mutex::default(),
             prepared: Prepared::default(),
         }
     }
 
     fn failure(&self, error: AdapterError) -> AdapterResult {
         AdapterResult::failure(self.id.clone(), StorageKind::Sql, error)
+    }
+
+    /// `table`'s columns' key types, from their declared types: a column of
+    /// integer affinity (a declared type containing `INT`, SQLite's rule) is
+    /// [`KeyType::Integer`], as SQLite stores `"007"` and `7.0` there as `7`;
+    /// every other column is as sent. SQLite has no `uuid` type.
+    fn key_types(
+        &self,
+        conn: &Connection,
+        table: &str,
+    ) -> Result<Arc<HashMap<String, KeyType>>, SqlError> {
+        if let Some(t) = self
+            .key_types
+            .lock()
+            .ok()
+            .and_then(|m| m.get(table).cloned())
+        {
+            return Ok(t);
+        }
+        let mut stmt = conn
+            .prepare("SELECT name, type FROM pragma_table_info(?1)")
+            .map_err(sql_err)?;
+        let columns = stmt
+            .query_map([table], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(sql_err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_err)?;
+        let map: HashMap<String, KeyType> = columns
+            .into_iter()
+            .map(|(name, declared)| {
+                let t = if declared.to_ascii_uppercase().contains("INT") {
+                    KeyType::Integer
+                } else {
+                    KeyType::AsSent
+                };
+                (name, t)
+            })
+            .collect();
+        let map = Arc::new(map);
+        // A table not created yet (a rebuild's shadow) is looked up again.
+        if !map.is_empty()
+            && let Ok(mut m) = self.key_types.lock()
+        {
+            m.insert(table.to_string(), Arc::clone(&map));
+        }
+        Ok(map)
+    }
+
+    fn key_types_for(
+        &self,
+        conn: &Connection,
+        table: &str,
+        columns: &[String],
+    ) -> Result<Vec<KeyType>, SqlError> {
+        let types = self.key_types(conn, table)?;
+        Ok(columns
+            .iter()
+            .map(|c| types.get(c).copied().unwrap_or(KeyType::AsSent))
+            .collect())
+    }
+
+    fn canonicalize(&self, conn: &Connection, plan: &mut SqlPlan) -> Result<(), SqlError> {
+        let types = self.key_types_for(conn, &plan.table, &plan.primary_key_columns)?;
+        plan.canonicalize_key(&types)
+    }
+
+    /// Refuse to start (exit 4) on a mapped table whose guard lanes hold a
+    /// key not in canonical form: written as sent by an earlier version.
+    /// Reads the table's lane keys, stopping at the first such key.
+    fn check_lane_keys(&self, conn: &Connection) -> Result<(), SqlError> {
+        for (table, columns) in exec::mapped_keys(&self.builder) {
+            let types = self.key_types_for(conn, &table, &columns)?;
+            if types.iter().all(|t| *t == KeyType::AsSent) {
+                continue;
+            }
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT entity_key FROM kulyrax_projection_state WHERE target_table = ?1",
+                )
+                .map_err(sql_err)?;
+            let mut rows = stmt.query([&table]).map_err(sql_err)?;
+            while let Some(row) = rows.next().map_err(sql_err)? {
+                let key: String = row.get(0).map_err(sql_err)?;
+                if !exec::is_canonical_key(&key, &types) {
+                    return Err(exec::non_canonical_lanes(
+                        &format!("SQLite database {}", self.path),
+                        &table,
+                        &key,
+                        &format!(
+                            "Rebuild the table from the full history: kulyrax rebuild --adapter {} \
+                             --events <the history> (with --config and --mappings)",
+                            self.id
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The connection and the open batch, locked in that order.
@@ -218,7 +322,8 @@ impl StorageAdapter for SqliteAdapter {
                         "SQLite connection unavailable".to_string(),
                     ));
                 };
-                exec::ensure_schema(SqliteTxn::begin_schema(conn)?)
+                exec::ensure_schema(SqliteTxn::begin_schema(conn)?)?;
+                self.check_lane_keys(conn)
             })
             .map_err(AdapterError::from)
     }
@@ -234,18 +339,21 @@ impl StorageAdapter for SqliteAdapter {
                 "a batch is already open on this adapter".to_string(),
             ));
         }
-        // Events that fail to plan are left to `handle`, which reports them.
+        // Events that fail to plan, or whose key is not valid for its column,
+        // are left to `handle`, which reports them.
         let plans: Vec<_> = events
             .iter()
             .filter_map(|e| {
-                exec::plan_event(
+                let mut p = exec::plan_event(
                     &self.id,
                     &self.builder,
                     &self.upcasters,
                     self.migration_policy,
                     e,
                 )
-                .ok()
+                .ok()?;
+                self.canonicalize(conn, &mut p.plan).ok()?;
+                Some(p)
             })
             .collect();
         let mut txn =
@@ -297,7 +405,7 @@ impl StorageAdapter for SqliteAdapter {
         if let Err(e) = self.prepared.require() {
             return self.failure(AdapterError::WriteFailed(e));
         }
-        let planned = match exec::plan_event(
+        let mut planned = match exec::plan_event(
             &self.id,
             &self.builder,
             &self.upcasters,
@@ -307,12 +415,6 @@ impl StorageAdapter for SqliteAdapter {
             Ok(p) => p,
             Err(result) => return result,
         };
-        // Before any write: this entity may have guard lanes from now on.
-        match self.known.lock() {
-            Ok(mut known) => known.note(&planned.plan.table, &planned.plan.entity_key),
-            Err(_) => return self.failure(poisoned()),
-        }
-
         let (conn, mut batch) = match self.lock() {
             Ok(locks) => locks,
             Err(e) => return self.failure(e),
@@ -321,6 +423,16 @@ impl StorageAdapter for SqliteAdapter {
             Ok(c) => c,
             Err(e) => return self.failure(e),
         };
+        // The key in canonical form before anything reads or notes its lane.
+        if let Err(e) = self.canonicalize(conn, &mut planned.plan) {
+            return self.failure(e.into());
+        }
+        // Before any write: this entity may have guard lanes from now on.
+        match self.known.lock() {
+            Ok(mut known) => known.note(&planned.plan.table, &planned.plan.entity_key),
+            Err(_) => return self.failure(poisoned()),
+        }
+
         let outcome = match batch.as_mut() {
             Some(cache) => {
                 exec::project_in(&mut SqliteTxn::joined(conn), &planned.plan, event, cache)

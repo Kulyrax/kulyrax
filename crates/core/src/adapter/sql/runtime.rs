@@ -145,7 +145,7 @@ impl SqlRuntimeBuilder {
 /// resolved `primary_key` value(s), single-column keys included — exactly one
 /// encoding path, so naive concatenation can never make `("AB","C")` collide
 /// with `("A","BC")`.
-fn encode_entity_key(key_values: &[serde_json::Value]) -> Result<String, SqlError> {
+pub(crate) fn encode_entity_key(key_values: &[serde_json::Value]) -> Result<String, SqlError> {
     serde_json::to_string(key_values)
         .map_err(|e| SqlError::BuildFailed(format!("failed to encode entity key: {}", e)))
 }
