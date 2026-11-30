@@ -17,12 +17,14 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use bytes::BytesMut;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
-use postgres::types::ToSql;
+use postgres::types::{IsNull, ToSql, Type, to_sql_checked};
 use postgres::{NoTls, Statement};
 use r2d2_postgres::PostgresConnectionManager;
 use serde::Deserialize;
 use serde_json::Value;
+use uuid::Uuid;
 
 use kulyrax_core::adapter::sql::adapter::SqlError;
 use kulyrax_core::adapter::sql::exec::{
@@ -69,8 +71,19 @@ enum PgColType {
     Timestamptz,
     Timestamp,
     Date,
-    /// numeric / uuid / json / jsonb / anything else — bound as text and left
-    /// to Postgres's assignment cast.
+    /// `uuid`: the value must be a UUID string (checked here, so the error
+    /// names the column and the value), bound as a real `uuid`.
+    Uuid,
+    /// `json` / `jsonb`: the JSON value itself, as JSON text (a JSON string
+    /// stays a JSON string), cast to the column's type.
+    Json,
+    /// An array column: a JSON array is written as a Postgres array literal
+    /// (`{1,2}`), a string is taken as one already; cast to the column's
+    /// type.
+    Array,
+    /// Anything else (`numeric`, `bytea`, `inet`, `interval`, enums,
+    /// domains, user types, …): the value's text, cast to the column's type,
+    /// so Postgres parses it as it would a literal.
     Other,
 }
 
@@ -86,12 +99,59 @@ impl PgColType {
             "timestamp without time zone" => PgColType::Timestamp,
             "date" => PgColType::Date,
             "character varying" | "character" | "text" | "name" | "citext" => PgColType::Text,
+            "uuid" => PgColType::Uuid,
+            "json" | "jsonb" => PgColType::Json,
+            "ARRAY" => PgColType::Array,
             _ => PgColType::Other,
         }
     }
+
+    /// Bound as text and cast to the column's own type in the SQL.
+    fn is_cast(self) -> bool {
+        matches!(self, PgColType::Json | PgColType::Array | PgColType::Other)
+    }
 }
 
-type ColTypes = HashMap<String, PgColType>;
+/// One column of a mapped table: how its values bind, and its type as
+/// Postgres names it, for casts and errors.
+///
+/// `sql_type` comes from `format_type(atttypid, atttypmod)` (e.g. `uuid`,
+/// `numeric(10,2)`, `integer[]`, `public."My Type"`): the catalog's own
+/// spelling, with every identifier already quoted where it needs to be, and
+/// never event data. It is the only text from outside the mapping that goes
+/// into SQL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PgCol {
+    kind: PgColType,
+    sql_type: String,
+}
+
+impl PgCol {
+    /// The `::<type>` to put on this column's placeholder, if any. A `uuid`
+    /// domain is bound as `uuid` and cast to the domain.
+    fn cast(&self) -> Option<&str> {
+        (self.kind.is_cast() || self.is_uuid_domain()).then_some(self.sql_type.as_str())
+    }
+
+    fn is_uuid_domain(&self) -> bool {
+        self.kind == PgColType::Uuid && self.sql_type != "uuid"
+    }
+
+    /// The cast for a bare parameter: `text::<type>` (or `uuid::<domain>`).
+    /// `$2::numeric` alone would make the parameter itself numeric, and the
+    /// text bound to it would be refused; `$2::text::numeric` keeps the
+    /// parameter text and casts its value.
+    fn placeholder_cast(&self) -> Option<String> {
+        let from = if self.is_uuid_domain() {
+            "uuid"
+        } else {
+            "text"
+        };
+        self.cast().map(|t| format!("{from}::{t}"))
+    }
+}
+
+type ColTypes = HashMap<String, PgCol>;
 
 /// The `config:` block for `type: postgres` — moved out of
 /// `kulyrax-core::runtime::config` in Phase 28 (Postgres no longer has a
@@ -270,21 +330,31 @@ impl PostgresAdapter {
         // same-named table in another schema could lend its types, and the
         // batched `unnest($n::<type>[])` path then cast values into the real
         // columns silently (G0); a qualified name found nothing.
+        // `format_type` gives the column's own type as SQL spells it
+        // (`numeric(10,2)`, a domain or enum, schema-qualified where needed),
+        // which the batched path casts to.
         let rows = client
             .query(
-                "SELECT c.column_name, c.data_type
+                "SELECT c.column_name, c.data_type, format_type(a.atttypid, a.atttypmod)
                  FROM information_schema.columns c
                  JOIN pg_class t ON t.relname = c.table_name
                  JOIN pg_namespace n ON n.oid = t.relnamespace AND n.nspname = c.table_schema
+                 JOIN pg_attribute a ON a.attrelid = t.oid AND a.attname = c.column_name
                  WHERE t.oid = to_regclass($1)",
                 &[&table],
             )
-            .map_err(|e| SqlError::ExecutionFailed(e.to_string()))?;
+            .map_err(pg_err)?;
         let mut map = ColTypes::new();
         for row in rows {
             let name: String = row.get(0);
             let dt: String = row.get(1);
-            map.insert(name, PgColType::from_data_type(&dt));
+            map.insert(
+                name,
+                PgCol {
+                    kind: PgColType::from_data_type(&dt),
+                    sql_type: row.get(2),
+                },
+            );
         }
         let arc = Arc::new(map);
         if let Ok(mut m) = self.col_types.lock() {
@@ -589,13 +659,56 @@ impl Drop for PostgresTxn<'_> {
 }
 
 fn pg_err(e: postgres::Error) -> SqlError {
-    SqlError::ExecutionFailed(e.to_string())
+    SqlError::ExecutionFailed(describe(&e))
+}
+
+/// The server's own message for a database error (the driver's `Display`
+/// says only "db error"), with its detail and hint; the driver's text for
+/// anything else.
+fn describe(e: &postgres::Error) -> String {
+    let Some(db) = e.as_db_error() else {
+        return e.to_string();
+    };
+    let mut s = db.message().to_string();
+    if let Some(d) = db.detail() {
+        s.push_str(&format!(" ({d})"));
+    }
+    if let Some(h) = db.hint() {
+        s.push_str(&format!("; hint: {h}"));
+    }
+    s
+}
+
+/// SQL `NULL` for a parameter of any type. `None::<&str>` is accepted only
+/// for text parameters, so a null in an `integer`, `date`, `uuid`, ...
+/// column failed one event at a time.
+#[derive(Debug)]
+struct AnyNull;
+
+impl ToSql for AnyNull {
+    fn to_sql(
+        &self,
+        _ty: &Type,
+        _out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(IsNull::Yes)
+    }
+
+    fn accepts(_ty: &Type) -> bool {
+        true
+    }
+
+    to_sql_checked!();
 }
 
 /// A single owned, bindable value.
+#[derive(Debug, PartialEq)]
 enum Bound {
     Null,
+    /// Text, for a text column, or for a column cast from text in the SQL
+    /// ([`PgCol::cast`]).
     Text(String),
+    Uuid(Uuid),
     SmallInt(i16),
     Int(i32),
     BigInt(i64),
@@ -609,8 +722,9 @@ enum Bound {
 impl Bound {
     fn as_sql(&self) -> &(dyn ToSql + Sync) {
         match self {
-            Bound::Null => &Option::<&str>::None,
+            Bound::Null => &AnyNull,
             Bound::Text(s) => s,
+            Bound::Uuid(v) => v,
             Bound::SmallInt(v) => v,
             Bound::Int(v) => v,
             Bound::BigInt(v) => v,
@@ -623,12 +737,49 @@ impl Bound {
     }
 }
 
-/// Convert a JSON scalar to the bind form for `col_type` (Phase 19.3).
+/// The one conversion every mapped column goes through, key or value, on
+/// both paths: `column` of `table` must exist, and `v` must convert to its
+/// type. Every error names the table's column and its type.
+fn bind_column(
+    col_types: &ColTypes,
+    table: &str,
+    column: &str,
+    v: &Value,
+) -> Result<Bound, SqlError> {
+    let col = col_types.get(column).ok_or_else(|| {
+        SqlError::ExecutionFailed(format!(
+            "column '{column}' of mapping is not in table '{table}'"
+        ))
+    })?;
+    bind_value(v, col.kind).map_err(|e| {
+        let why = match e {
+            SqlError::ExecutionFailed(m) => m,
+            other => other.to_string(),
+        };
+        SqlError::ExecutionFailed(format!("column '{column}' ({}): {why}", col.sql_type))
+    })
+}
+
+/// Convert a JSON value to the bind form for `col_type` (Phase 19.3).
 fn bind_value(v: &Value, col_type: PgColType) -> Result<Bound, SqlError> {
     if v.is_null() {
         return Ok(Bound::Null);
     }
     match col_type {
+        PgColType::Uuid => v
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .map(Bound::Uuid)
+            .ok_or_else(|| SqlError::ExecutionFailed(format!("expected a UUID, got {v}"))),
+        PgColType::Json => serde_json::to_string(v)
+            .map(Bound::Text)
+            .map_err(|e| SqlError::ExecutionFailed(format!("not JSON: {e}"))),
+        PgColType::Array => pg_array_literal(v).map(Bound::Text).ok_or_else(|| {
+            SqlError::ExecutionFailed(format!(
+                "expected a JSON array or a Postgres array literal, got {v}"
+            ))
+        }),
+        PgColType::Other => Ok(Bound::Text(exec::scalar_to_string(v))),
         PgColType::Bool => v
             .as_bool()
             .map(Bound::Bool)
@@ -678,23 +829,117 @@ fn bind_value(v: &Value, col_type: PgColType) -> Result<Bound, SqlError> {
             .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
             .map(Bound::Date)
             .ok_or_else(|| SqlError::ExecutionFailed(format!("expected a date, got {v}"))),
-        PgColType::Text | PgColType::Other => Ok(Bound::Text(exec::scalar_to_string(v))),
+        PgColType::Text => Ok(Bound::Text(exec::scalar_to_string(v))),
+    }
+}
+
+/// A Postgres array literal for `v`: a JSON array becomes `{1,"a b",NULL}`
+/// (nested arrays nest; strings and objects are double-quoted and escaped),
+/// a JSON string is taken as a literal already. `None` for anything else.
+/// Postgres checks the elements against the array's element type.
+fn pg_array_literal(v: &Value) -> Option<String> {
+    fn element(v: &Value, out: &mut String) {
+        match v {
+            Value::Null => out.push_str("NULL"),
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Number(n) => out.push_str(&n.to_string()),
+            Value::Array(items) => array(items, out),
+            Value::String(s) => quoted(s, out),
+            Value::Object(_) => quoted(&v.to_string(), out),
+        }
+    }
+    fn quoted(s: &str, out: &mut String) {
+        out.push('"');
+        for c in s.chars() {
+            if c == '"' || c == '\\' {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out.push('"');
+    }
+    fn array(items: &[Value], out: &mut String) {
+        out.push('{');
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            element(item, out);
+        }
+        out.push('}');
+    }
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(items) => {
+            let mut out = String::new();
+            array(items, &mut out);
+            Some(out)
+        }
+        _ => None,
     }
 }
 
 impl PostgresTxn<'_> {
     fn bind_write(&self, w: &SqlWrite) -> Result<Vec<Bound>, SqlError> {
-        let mut out = Vec::with_capacity(w.values.len());
-        for (col, val) in w.columns.iter().zip(&w.values) {
-            let ct = self.col_types.get(col).copied().ok_or_else(|| {
-                SqlError::ExecutionFailed(format!(
-                    "column '{col}' of mapping is not in table '{}'",
-                    w.table
-                ))
-            })?;
-            out.push(bind_value(val, ct)?);
+        w.columns
+            .iter()
+            .zip(&w.values)
+            .map(|(col, val)| bind_column(&self.col_types, &w.table, col, val))
+            .collect()
+    }
+
+    /// What follows `::` on `column`'s placeholder (`text::numeric(10,2)`),
+    /// if it is cast.
+    fn cast(&self, column: &str) -> Option<String> {
+        self.col_types.get(column).and_then(PgCol::placeholder_cast)
+    }
+
+    /// Run one event's statement. A value the server could not parse as its
+    /// column's type (SQLSTATE class 22, data exception: the cast of a text
+    /// value) is reported against the column whose value the server's
+    /// message quotes, or every cast column when it quotes none of them.
+    fn execute_bound(
+        &mut self,
+        sql: &str,
+        columns: &[String],
+        bounds: &[Bound],
+    ) -> Result<(), SqlError> {
+        let params: Vec<&(dyn ToSql + Sync)> = bounds.iter().map(|b| b.as_sql()).collect();
+        let result = match self.statement(sql)? {
+            Some(stmt) => self.client.execute(&stmt, &params),
+            None => self.client.execute(sql, &params),
+        };
+        let Err(e) = result else {
+            return Ok(());
+        };
+        let data_exception = e.code().is_some_and(|c| c.code().starts_with("22"));
+        if !data_exception {
+            return Err(pg_err(e));
         }
-        Ok(out)
+        let message = describe(&e);
+        let cast: Vec<(&String, &PgCol, &str)> = columns
+            .iter()
+            .zip(bounds)
+            .filter_map(|(c, b)| match (self.col_types.get(c), b) {
+                (Some(t), Bound::Text(v)) if t.cast().is_some() => Some((c, t, v.as_str())),
+                _ => None,
+            })
+            .collect();
+        let quoted: Vec<&(&String, &PgCol, &str)> = cast
+            .iter()
+            .filter(|(_, _, v)| message.contains(&format!("\"{v}\"")))
+            .collect();
+        let name = |(c, t, _): &&(&String, &PgCol, &str)| format!("'{c}' ({})", t.sql_type);
+        let named: Vec<String> = if quoted.is_empty() {
+            cast.iter().map(|x| name(&x)).collect()
+        } else {
+            quoted.iter().map(name).collect()
+        };
+        Err(SqlError::ExecutionFailed(match named.as_slice() {
+            [] => message,
+            [one] => format!("column {one}: {message}"),
+            many => format!("one of columns {}: {message}", many.join(", ")),
+        }))
     }
 }
 
@@ -894,18 +1139,21 @@ impl SqlTxn for PostgresTxn<'_> {
         if let Some((pending, entity_key)) = self.deferred.as_mut() {
             return pending.write(entity_key, &self.col_types, w, bounds);
         }
-        let sql = w.render(Placeholders::Dollar);
-        let params: Vec<&(dyn ToSql + Sync)> = bounds.iter().map(|b| b.as_sql()).collect();
-        self.execute(&sql, &params)
+        // Cast columns carry `::<type>` on their placeholder: the value is
+        // bound as text and Postgres parses it as the column's type, in the
+        // INSERT and, through `excluded`, the ON CONFLICT update.
+        let sql = w.render_with_casts(Placeholders::Dollar, |c| self.cast(c));
+        self.execute_bound(&sql, &w.columns, &bounds)
     }
 
     fn delete_row(&mut self, table: &str, cols: &[String], vals: &[Value]) -> Result<(), SqlError> {
-        // The key columns' types come from the same introspected map.
-        let mut bounds = Vec::with_capacity(vals.len());
-        for (col, v) in cols.iter().zip(vals) {
-            let ct = self.col_types.get(col).copied().unwrap_or(PgColType::Text);
-            bounds.push(bind_value(v, ct)?);
-        }
+        // Key columns convert exactly as written columns do (`bind_column`):
+        // a key column not in the table is the same error, not text.
+        let bounds = cols
+            .iter()
+            .zip(vals)
+            .map(|(col, v)| bind_column(&self.col_types, table, col, v))
+            .collect::<Result<Vec<_>, _>>()?;
         if let Some((pending, entity_key)) = self.deferred.as_mut() {
             pending.delete(
                 table,
@@ -918,12 +1166,14 @@ impl SqlTxn for PostgresTxn<'_> {
         let where_clause = cols
             .iter()
             .enumerate()
-            .map(|(i, c)| format!("{c} = ${}", i + 1))
+            .map(|(i, c)| match self.cast(c) {
+                Some(t) => format!("{c} = ${}::{t}", i + 1),
+                None => format!("{c} = ${}", i + 1),
+            })
             .collect::<Vec<_>>()
             .join(" AND ");
         let sql = format!("DELETE FROM {table} WHERE {where_clause}");
-        let params: Vec<&(dyn ToSql + Sync)> = bounds.iter().map(|b| b.as_sql()).collect();
-        self.execute(&sql, &params)
+        self.execute_bound(&sql, cols, &bounds)
     }
 
     fn upsert_guard_row(&mut self, row: &GuardRow) -> Result<(), SqlError> {
@@ -1221,8 +1471,132 @@ mod tests {
             PgColType::from_data_type("character varying"),
             PgColType::Text
         );
-        assert_eq!(PgColType::from_data_type("uuid"), PgColType::Other);
-        assert_eq!(PgColType::from_data_type("jsonb"), PgColType::Other);
+        assert_eq!(PgColType::from_data_type("uuid"), PgColType::Uuid);
+        assert_eq!(PgColType::from_data_type("jsonb"), PgColType::Json);
+        assert_eq!(PgColType::from_data_type("json"), PgColType::Json);
+        assert_eq!(PgColType::from_data_type("ARRAY"), PgColType::Array);
+        assert_eq!(PgColType::from_data_type("numeric"), PgColType::Other);
+        assert_eq!(PgColType::from_data_type("bytea"), PgColType::Other);
+    }
+
+    fn col(kind: PgColType, sql_type: &str) -> PgCol {
+        PgCol {
+            kind,
+            sql_type: sql_type.to_string(),
+        }
+    }
+
+    /// A uuid is validated and bound as a real UUID, in the usual forms.
+    #[test]
+    fn uuids_bind_as_uuids() {
+        use serde_json::json;
+        let want = Uuid::parse_str("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11").unwrap();
+        for form in [
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11",
+            "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}",
+            "a0eebc999c0b4ef8bb6d6bb9bd380a11",
+        ] {
+            assert_eq!(
+                bind_value(&json!(form), PgColType::Uuid).unwrap(),
+                Bound::Uuid(want),
+                "{form}"
+            );
+        }
+        for bad in [
+            json!("not-a-uuid"),
+            json!("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1"),
+            json!("6f1c1e0a-zzzz-4a8e-9c3b-2f6a7d8e9f01"),
+            json!(42),
+        ] {
+            assert!(bind_value(&bad, PgColType::Uuid).is_err(), "{bad}");
+        }
+    }
+
+    /// Key and value columns go through `bind_column`: an error names the
+    /// column, its type and the value; a column not in the table is one
+    /// error, whatever the column is for.
+    #[test]
+    fn errors_name_the_column_type_and_value() {
+        use serde_json::json;
+        let types = ColTypes::from([("owner".to_string(), col(PgColType::Uuid, "uuid"))]);
+        let err = bind_column(&types, "items", "owner", &json!("nope"))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("column 'owner' (uuid)"), "{err}");
+        assert!(err.contains("expected a UUID, got \"nope\""), "{err}");
+        let err = bind_column(&types, "items", "id", &json!("x"))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains("column 'id' of mapping is not in table 'items'"),
+            "{err}"
+        );
+    }
+
+    /// Every other non-native type binds as text and is cast in the SQL;
+    /// `uuid` is cast only when it is a domain.
+    #[test]
+    fn casts_by_type() {
+        use serde_json::json;
+        assert_eq!(col(PgColType::Uuid, "uuid").cast(), None);
+        assert_eq!(col(PgColType::Uuid, "item_id").cast(), Some("item_id"));
+        // A bare parameter keeps the type it is bound as, then is cast.
+        assert_eq!(
+            col(PgColType::Other, "numeric(10,2)")
+                .placeholder_cast()
+                .as_deref(),
+            Some("text::numeric(10,2)")
+        );
+        assert_eq!(
+            col(PgColType::Uuid, "item_id")
+                .placeholder_cast()
+                .as_deref(),
+            Some("uuid::item_id")
+        );
+        assert_eq!(col(PgColType::Uuid, "uuid").placeholder_cast(), None);
+        assert_eq!(
+            col(PgColType::Other, "numeric(10,2)").cast(),
+            Some("numeric(10,2)")
+        );
+        assert_eq!(col(PgColType::Json, "jsonb").cast(), Some("jsonb"));
+        assert_eq!(col(PgColType::Array, "integer[]").cast(), Some("integer[]"));
+        assert_eq!(col(PgColType::Text, "text").cast(), None);
+        assert_eq!(col(PgColType::Int, "integer").cast(), None);
+        // JSON keeps its JSON form: a string stays a quoted JSON string.
+        assert_eq!(
+            bind_value(&json!("x"), PgColType::Json).unwrap(),
+            Bound::Text("\"x\"".into())
+        );
+        assert_eq!(
+            bind_value(&json!(12.5), PgColType::Other).unwrap(),
+            Bound::Text("12.5".into())
+        );
+        assert_eq!(
+            bind_value(&json!(null), PgColType::Uuid).unwrap(),
+            Bound::Null
+        );
+    }
+
+    #[test]
+    fn json_arrays_become_postgres_array_literals() {
+        use serde_json::json;
+        assert_eq!(
+            pg_array_literal(&json!([1, 2, null])).as_deref(),
+            Some("{1,2,NULL}")
+        );
+        assert_eq!(
+            pg_array_literal(&json!(["a b", "q\"x", "b\\s"])).as_deref(),
+            Some(r#"{"a b","q\"x","b\\s"}"#)
+        );
+        assert_eq!(
+            pg_array_literal(&json!([[1, 2], [3, 4]])).as_deref(),
+            Some("{{1,2},{3,4}}")
+        );
+        assert_eq!(pg_array_literal(&json!("{7,8}")).as_deref(), Some("{7,8}"));
+        assert_eq!(pg_array_literal(&json!(5)), None);
     }
 
     #[test]

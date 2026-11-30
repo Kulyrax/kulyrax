@@ -1781,6 +1781,7 @@ dependencies = [
 name = "kulyrax-adapter-postgres"
 version = "1.0.0-rc.1"
 dependencies = [
+ "bytes",
  "chrono",
  "kulyrax-core",
  "postgres",
@@ -1790,6 +1791,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "uuid",
 ]
 
 [[package]]
@@ -2647,6 +2649,7 @@ dependencies = [
  "chrono",
  "fallible-iterator 0.2.0",
  "postgres-protocol",
+ "uuid",
 ]
 
 [[package]]
