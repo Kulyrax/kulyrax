@@ -78,9 +78,29 @@ impl SqlWrite {
     /// all: its upsert clause is `ON DUPLICATE KEY UPDATE`, keyed off the
     /// table's own primary key rather than a stated `conflict_target`.
     pub fn render(&self, ph: Placeholders) -> String {
+        self.render_with_casts(ph, |_| None)
+    }
+
+    /// [`SqlWrite::render`], with `cast(column)` appended to that column's
+    /// placeholder as `::<type>` when it returns one (Postgres: a value
+    /// bound as text and cast to the column's own type, e.g. `$2::uuid`).
+    /// The `ON CONFLICT … DO UPDATE` reads the cast values through
+    /// `excluded`, so they are cast there too. `cast` must return a type as
+    /// the database spells it (from its catalog), never event data.
+    pub fn render_with_casts(
+        &self,
+        ph: Placeholders,
+        cast: impl Fn(&str) -> Option<String>,
+    ) -> String {
         let cols = self.columns.join(", ");
-        let vals = (1..=self.columns.len())
-            .map(|i| ph.nth(i))
+        let vals = self
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| match cast(c) {
+                Some(t) => format!("{}::{t}", ph.nth(i + 1)),
+                None => ph.nth(i + 1),
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let mut sql = format!("INSERT INTO {} ({}) VALUES ({})", self.table, cols, vals);
@@ -1033,6 +1053,18 @@ mod tests {
         assert_eq!(
             w.render(Placeholders::Dollar),
             "INSERT INTO users (email, id) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET email = excluded.email, id = excluded.id"
+        );
+    }
+
+    /// Postgres: a cast column's placeholder carries `::<type>`; the others,
+    /// and the `ON CONFLICT` clause, are unchanged.
+    #[test]
+    fn casts_go_on_the_placeholders_they_name() {
+        let w = write(&["id"], &["email", "id"]);
+        assert_eq!(
+            w.render_with_casts(Placeholders::Dollar, |c| (c == "id")
+                .then(|| "uuid".to_string())),
+            "INSERT INTO users (email, id) VALUES ($1, $2::uuid) ON CONFLICT (id) DO UPDATE SET email = excluded.email, id = excluded.id"
         );
     }
 

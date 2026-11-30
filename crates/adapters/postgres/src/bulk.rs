@@ -30,7 +30,9 @@ use postgres::types::ToSql;
 use kulyrax_core::adapter::sql::adapter::SqlError;
 use kulyrax_core::adapter::sql::exec::{GuardRow, SqlWrite};
 
-use super::{Bound, ColTypes, PgColType};
+use uuid::Uuid;
+
+use super::{Bound, ColTypes, PgCol, PgColType};
 
 /// A row to insert or upsert: column → value.
 struct PendingRow {
@@ -273,18 +275,42 @@ impl TableWrites {
     }
 }
 
-fn col_type(types: &ColTypes, column: &str) -> PgColType {
-    types.get(column).copied().unwrap_or(PgColType::Text)
+/// A batched column's type. Every value was bound through `bind_column`
+/// when its event was handled, so a column missing here is a bug, reported
+/// as an error rather than written as text.
+fn col_type(types: &ColTypes, table: &str, column: &str) -> Result<PgCol, SqlError> {
+    types.get(column).cloned().ok_or_else(|| {
+        SqlError::ExecutionFailed(format!(
+            "column '{column}' of mapping is not in table '{table}'"
+        ))
+    })
 }
 
-/// `$1::text[], $2::int8[], …` for `columns`.
-fn unnest_args(columns: &[Column]) -> String {
-    columns
+/// The array parameters for `columns`, each aliased `u.c0`, `u.c1`, ...:
+/// `unnest($1::text[], $2::int8[], $3::uuid[]) AS u(c0, c1, c2)`.
+fn unnest_from(columns: &[Column]) -> String {
+    let args = columns
         .iter()
         .enumerate()
         .map(|(i, c)| format!("${}::{}", i + 1, c.sql_type()))
         .collect::<Vec<_>>()
-        .join(", ")
+        .join(", ");
+    let aliases = (0..columns.len())
+        .map(|i| format!("c{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("unnest({args}) AS u({aliases})")
+}
+
+/// `u.c<i>`, cast to the column's own type when it is bound as text (or as
+/// `uuid` for a `uuid` domain). The cast is per row, after `unnest`, so an
+/// array column's value stays one array (`unnest` would flatten an array of
+/// arrays).
+fn unnested(i: usize, col: &PgCol) -> String {
+    match col.cast() {
+        Some(t) => format!("u.c{i}::{t}"),
+        None => format!("u.c{i}"),
+    }
 }
 
 fn params(columns: &[Column]) -> Vec<&(dyn ToSql + Sync)> {
@@ -301,26 +327,26 @@ fn delete_rows(
         return Ok(());
     };
     let names: Vec<String> = first.iter().map(|(c, _)| c.clone()).collect();
-    let mut columns: Vec<Column> = names
+    let cols = names
         .iter()
-        .map(|c| Column::new(col_type(types, c)))
-        .collect();
+        .map(|c| col_type(types, table, c))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut columns: Vec<Column> = cols.iter().map(Column::new).collect();
     for key in keys {
         for (column, (_, value)) in columns.iter_mut().zip(key) {
             column.push(value)?;
         }
     }
-    let aliases: Vec<String> = (0..names.len()).map(|i| format!("k{i}")).collect();
     let matches = names
         .iter()
-        .zip(&aliases)
-        .map(|(c, a)| format!("t.{c} = d.{a}"))
+        .zip(&cols)
+        .enumerate()
+        .map(|(i, (c, col))| format!("t.{c} = {}", unnested(i, col)))
         .collect::<Vec<_>>()
         .join(" AND ");
     let sql = format!(
-        "DELETE FROM {table} AS t USING unnest({}) AS d({}) WHERE {matches}",
-        unnest_args(&columns),
-        aliases.join(", ")
+        "DELETE FROM {table} AS t USING {} WHERE {matches}",
+        unnest_from(&columns)
     );
     execute(&sql, &params(&columns))
 }
@@ -332,20 +358,27 @@ fn insert_rows(
     rows: Vec<BTreeMap<String, Bound>>,
     execute: &mut impl FnMut(&str, &[&(dyn ToSql + Sync)]) -> Result<(), SqlError>,
 ) -> Result<(), SqlError> {
-    let mut columns: Vec<Column> = shape
+    let cols = shape
         .columns
         .iter()
-        .map(|c| Column::new(col_type(types, c)))
-        .collect();
+        .map(|c| col_type(types, table, c))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut columns: Vec<Column> = cols.iter().map(Column::new).collect();
     for mut row in rows {
         for (column, name) in columns.iter_mut().zip(&shape.columns) {
             column.push(row.remove(name).unwrap_or(Bound::Null))?;
         }
     }
+    let select = cols
+        .iter()
+        .enumerate()
+        .map(|(i, col)| unnested(i, col))
+        .collect::<Vec<_>>()
+        .join(", ");
     let mut sql = format!(
-        "INSERT INTO {table} ({}) SELECT * FROM unnest({})",
+        "INSERT INTO {table} ({}) SELECT {select} FROM {}",
         shape.columns.join(", "),
-        unnest_args(&columns)
+        unnest_from(&columns)
     );
     if !shape.conflict_target.is_empty() {
         let set = shape
@@ -435,7 +468,10 @@ fn write_guards(
 /// One column of rows as a typed array parameter, typed by the column's
 /// introspected type (the same type its per-event bind uses).
 enum Column {
+    /// Text, also for a column bound as text and cast to its own type
+    /// after `unnest` (see `unnested`).
     Text(Vec<Option<String>>),
+    Uuid(Vec<Option<Uuid>>),
     SmallInt(Vec<Option<i16>>),
     Int(Vec<Option<i32>>),
     BigInt(Vec<Option<i64>>),
@@ -447,9 +483,12 @@ enum Column {
 }
 
 impl Column {
-    fn new(t: PgColType) -> Self {
-        match t {
-            PgColType::Text | PgColType::Other => Column::Text(Vec::new()),
+    fn new(col: &PgCol) -> Self {
+        match col.kind {
+            PgColType::Text | PgColType::Json | PgColType::Array | PgColType::Other => {
+                Column::Text(Vec::new())
+            }
+            PgColType::Uuid => Column::Uuid(Vec::new()),
             PgColType::SmallInt => Column::SmallInt(Vec::new()),
             PgColType::Int => Column::Int(Vec::new()),
             PgColType::BigInt => Column::BigInt(Vec::new()),
@@ -461,23 +500,26 @@ impl Column {
         }
     }
 
-    fn sql_type(&self) -> &'static str {
+    fn sql_type(&self) -> String {
         match self {
-            Column::Text(_) => "text[]",
-            Column::SmallInt(_) => "int2[]",
-            Column::Int(_) => "int4[]",
-            Column::BigInt(_) => "int8[]",
-            Column::Float(_) => "float8[]",
-            Column::Bool(_) => "bool[]",
-            Column::Tstz(_) => "timestamptz[]",
-            Column::Ts(_) => "timestamp[]",
-            Column::Date(_) => "date[]",
+            Column::Text(_) => "text[]".to_string(),
+            Column::Uuid(_) => "uuid[]".to_string(),
+            Column::SmallInt(_) => "int2[]".to_string(),
+            Column::Int(_) => "int4[]".to_string(),
+            Column::BigInt(_) => "int8[]".to_string(),
+            Column::Float(_) => "float8[]".to_string(),
+            Column::Bool(_) => "bool[]".to_string(),
+            Column::Tstz(_) => "timestamptz[]".to_string(),
+            Column::Ts(_) => "timestamp[]".to_string(),
+            Column::Date(_) => "date[]".to_string(),
         }
     }
 
     fn push(&mut self, value: Bound) -> Result<(), SqlError> {
         match (self, value) {
             (Column::Text(v), Bound::Null) => v.push(None),
+            (Column::Uuid(v), Bound::Null) => v.push(None),
+            (Column::Uuid(v), Bound::Uuid(x)) => v.push(Some(x)),
             (Column::SmallInt(v), Bound::Null) => v.push(None),
             (Column::Int(v), Bound::Null) => v.push(None),
             (Column::BigInt(v), Bound::Null) => v.push(None),
@@ -508,6 +550,7 @@ impl Column {
     fn as_sql(&self) -> &(dyn ToSql + Sync) {
         match self {
             Column::Text(v) => v,
+            Column::Uuid(v) => v,
             Column::SmallInt(v) => v,
             Column::Int(v) => v,
             Column::BigInt(v) => v,

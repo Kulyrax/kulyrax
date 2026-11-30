@@ -19,10 +19,16 @@ serde_json = "1.0"
 # features → no openssl); r2d2 pool. The adapter path stays synchronous — the
 # driver's internal runtime is not exposed. `with-chrono-0_4` for typed
 # timestamptz/timestamp/date binding (Phase 19.3).
-postgres = { version = "0.19", features = ["with-chrono-0_4"] }
+postgres = { version = "0.19", features = ["with-chrono-0_4", "with-uuid-1"] }
 r2d2 = "0.8"
 r2d2_postgres = "0.18"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# `BytesMut`, the buffer `ToSql::to_sql` writes into, for the any-type NULL.
+# Already in the tree through `postgres`.
+bytes = "1"
+# A `uuid` column's values: validated and bound as real UUIDs
+# (`with-uuid-1` above). Already in the tree.
+uuid = "1"
 
 [dev-dependencies]
 # For pg_backend.rs's sql_cross_backend convergence test against the
