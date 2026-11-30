@@ -415,3 +415,59 @@ fn exit_4_when_a_batch_log_is_not_this_versions() {
         assert_eq!(std::fs::read(&log).expect("the log is kept"), bytes);
     }
 }
+
+/// rc.2, keys in canonical form: a guard lane keyed as an earlier version
+/// kept it (as sent, `["8"]` for an INTEGER key) makes the start refuse
+/// (exit 4), naming the table and `kulyrax rebuild`; the rebuild from the
+/// history replaces the lanes, and the next start runs.
+#[test]
+fn exit_4_on_lanes_keyed_as_sent_until_rebuilt() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let p = dir.path();
+    write(
+        p.join("config.yaml"),
+        "version: 1\nrouting:\n  file: routing.yaml\nadapters:\n  - type: sqlite\n    id: sql\n    priority: 10\n    config:\n      path: app.db\nsources:\n  - type: directory\n    id: in\n    path: events\n    state_dir: state\n",
+    );
+    write(p.join("routing.yaml"), "N: [sql]\n");
+    write(
+        p.join("mappings/sql/n.yaml"),
+        "event: N\ntable: nums\nprimary_key: id\nversion: 1\ncolumns:\n  id: payload.id\n  name: payload.name\n",
+    );
+    std::fs::create_dir_all(p.join("mappings/document")).expect("mkdir");
+    write(
+        p.join("events/000.json"),
+        r#"{"event_id":"n1","event_type":"N","payload":"{\"id\":\"7\",\"name\":\"seven\"}","metadata":{},"version":1,"sequence":1}"#,
+    );
+    rusqlite::Connection::open(p.join("app.db"))
+        .and_then(|c| c.execute_batch("CREATE TABLE nums (id INTEGER PRIMARY KEY, name TEXT)"))
+        .expect("create the table");
+    assert_code(kulyrax(p, RUN_ONCE), 0);
+
+    rusqlite::Connection::open(p.join("app.db"))
+        .and_then(|c| {
+            c.execute_batch(
+                "INSERT INTO kulyrax_projection_state \
+                 (target_table, entity_key, facet, last_sequence, last_event_id, deleted, permanent, processed_at) \
+                 VALUES ('nums', '[\"8\"]', '', 1, 'old', 0, 0, '2026-11-30T00:00:00Z')",
+            )
+        })
+        .expect("a lane keyed as sent");
+    let got = kulyrax(p, RUN_ONCE);
+    assert!(got.1.contains("table nums"), "{}", got.1);
+    assert!(got.1.contains("kulyrax rebuild"), "{}", got.1);
+    assert_code(got, 4);
+
+    let rebuild = [
+        "rebuild",
+        "--config",
+        "config.yaml",
+        "--mappings",
+        "mappings",
+        "--events",
+        "events",
+        "--adapter",
+        "sql",
+    ];
+    assert_code(kulyrax(p, &rebuild), 0);
+    assert_code(kulyrax(p, RUN_ONCE), 0);
+}

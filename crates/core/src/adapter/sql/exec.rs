@@ -962,6 +962,185 @@ pub fn plan_event(
     })
 }
 
+/// How a primary-key column's values are made canonical in the entity key,
+/// so that two spellings of one key are one guard lane, as they are one row.
+/// A backend that knows a key column's type says so
+/// ([`SqlPlan::canonicalize_key`]); otherwise keys compare as sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeyType {
+    /// The value as the event sent it.
+    AsSent,
+    /// A UUID: any form Postgres's `uuid` input accepts (any case, braces,
+    /// hyphens after any group of four digits or none) becomes the lower-case
+    /// hyphenated form; anything else is refused.
+    Uuid,
+    /// An integer column: an integer, an integral float (`7.0`) or a string
+    /// of digits with an optional sign (`"007"`, `"+7"`) becomes the JSON
+    /// integer (`7`). Any other value is left as sent, for the store to
+    /// judge.
+    Integer,
+}
+
+impl KeyType {
+    /// `v` in canonical form for this type. `Err` (a reason) only for a
+    /// [`KeyType::Uuid`] value that is not a UUID.
+    pub fn canonical(self, v: &Value) -> Result<Value, String> {
+        match self {
+            KeyType::AsSent => Ok(v.clone()),
+            KeyType::Uuid => v
+                .as_str()
+                .and_then(canonical_uuid)
+                .map(Value::String)
+                .ok_or_else(|| format!("expected a UUID, got {v}")),
+            KeyType::Integer => Ok(canonical_integer(v).map_or_else(|| v.clone(), Value::from)),
+        }
+    }
+}
+
+/// The lower-case hyphenated form of a UUID string Postgres's `uuid` input
+/// accepts: 32 hex digits, optionally in braces, with a hyphen allowed after
+/// any group of four digits (never two in a row, never first or last).
+pub fn canonical_uuid(s: &str) -> Option<String> {
+    let inner = match s.strip_prefix('{') {
+        Some(rest) => rest.strip_suffix('}')?,
+        None => s,
+    };
+    let mut hex = String::with_capacity(32);
+    let mut after_hyphen = false;
+    for c in inner.chars() {
+        if c == '-' {
+            if hex.is_empty() || !hex.len().is_multiple_of(4) || after_hyphen || hex.len() == 32 {
+                return None;
+            }
+            after_hyphen = true;
+        } else if c.is_ascii_hexdigit() && hex.len() < 32 {
+            hex.push(c.to_ascii_lowercase());
+            after_hyphen = false;
+        } else {
+            return None;
+        }
+    }
+    if hex.len() != 32 || after_hyphen {
+        return None;
+    }
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
+}
+
+fn canonical_integer(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64().or_else(|| {
+            n.as_f64()
+                .filter(|f| f.fract() == 0.0 && *f >= i64::MIN as f64 && *f < i64::MAX as f64)
+                .map(|f| f as i64)
+        }),
+        Value::String(s) => {
+            let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.strip_prefix('+').unwrap_or(s).parse::<i64>().ok()
+        }
+        _ => None,
+    }
+}
+
+impl SqlPlan {
+    /// Make the entity key canonical: each primary-key value through its
+    /// column's [`KeyType`] (`types` pairs with `primary_key_columns`), and
+    /// the key encoded again. The row write keeps the values as sent; the
+    /// store reads them into the same row. A value that cannot be made
+    /// canonical fails the event, naming the column.
+    pub fn canonicalize_key(&mut self, types: &[KeyType]) -> Result<(), SqlError> {
+        if types.iter().all(|t| *t == KeyType::AsSent) {
+            return Ok(());
+        }
+        let values = self
+            .key_values
+            .iter()
+            .zip(&self.primary_key_columns)
+            .zip(types.iter().chain(std::iter::repeat(&KeyType::AsSent)))
+            .map(|((v, col), t)| {
+                t.canonical(v).map_err(|why| {
+                    SqlError::BuildFailed(format!("key column '{col}' of '{}': {why}", self.table))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.entity_key = super::runtime::encode_entity_key(&values)?;
+        Ok(())
+    }
+}
+
+/// Whether `entity_key`, as stored in a guard lane, is canonical for these
+/// key types: every value already in its canonical form. A key that does
+/// not decode, has the wrong arity or holds a value that cannot be made
+/// canonical is not.
+pub fn is_canonical_key(entity_key: &str, types: &[KeyType]) -> bool {
+    let Ok(Value::Array(values)) = serde_json::from_str::<Value>(entity_key) else {
+        return false;
+    };
+    values.len() == types.len()
+        && values
+            .iter()
+            .zip(types)
+            .all(|(v, t)| t.canonical(v).is_ok_and(|c| c == *v))
+}
+
+/// Each mapped table once, with its primary-key columns, sorted by table:
+/// what a backend checks at start ([`is_canonical_key`]).
+pub fn mapped_keys(builder: &SqlRuntimeBuilder) -> Vec<(String, Vec<String>)> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for m in builder.mappings().values() {
+        out.entry(m.table.clone())
+            .or_insert_with(|| m.primary_key.iter().cloned().collect());
+    }
+    out.into_iter().collect()
+}
+
+/// A regular expression (POSIX ERE, for Postgres `~` and MySQL `REGEXP`)
+/// that every stored key [`is_canonical_key`] accepts for `types` matches,
+/// with one exception: an [`KeyType::Integer`] value that is not an integer
+/// (left as sent) does not match. So a key that does not match is only a
+/// candidate, checked with [`is_canonical_key`]; a key that matches is
+/// canonical. Lets a backend find candidates without reading every key.
+pub fn strict_key_pattern(types: &[KeyType]) -> String {
+    const JSON_SCALAR: &str =
+        r#"("([^"\\]|\\.)*"|-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?|true|false|null)"#;
+    const UUID: &str = r#""[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}""#;
+    const INTEGER: &str = "-?(0|[1-9][0-9]*)";
+    let parts: Vec<&str> = types
+        .iter()
+        .map(|t| match t {
+            KeyType::Uuid => UUID,
+            KeyType::Integer => INTEGER,
+            KeyType::AsSent => JSON_SCALAR,
+        })
+        .collect();
+    format!(r"^\[{}\]$", parts.join(","))
+}
+
+/// The start-up refusal (exit 4) for a table whose guard lanes hold keys
+/// written as sent, before keys were canonical: re-keying them silently
+/// could merge two lanes, or keep the wrong one. `example` is one such key;
+/// `repair` says what to run.
+pub fn non_canonical_lanes(store: &str, table: &str, example: &str, repair: &str) -> SqlError {
+    SqlError::Format(crate::format::FormatError::new(
+        store,
+        crate::format::FormatProblem::Unrecognized(format!(
+            "table {table}: its guard lanes hold keys as an earlier version wrote them, not in \
+             canonical form (for example {example}), so two spellings of one key may hold two \
+             lanes. {repair}"
+        )),
+    ))
+}
+
 /// The adapter result for a [`project`] / [`project_in`] outcome.
 pub fn outcome_result(
     adapter_id: &str,
@@ -1066,6 +1245,85 @@ mod tests {
                 .then(|| "uuid".to_string())),
             "INSERT INTO users (email, id) VALUES ($1, $2::uuid) ON CONFLICT (id) DO UPDATE SET email = excluded.email, id = excluded.id"
         );
+    }
+
+    #[test]
+    fn uuids_take_their_canonical_form_as_postgres_reads_them() {
+        let want = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+        for form in [
+            want,
+            "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11",
+            "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}",
+            "a0eebc999c0b4ef8bb6d6bb9bd380a11",
+            "a0ee-bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11",
+            "{a0eebc99-9c0b4ef8-bb6d6bb9-bd380a11}",
+        ] {
+            assert_eq!(canonical_uuid(form).as_deref(), Some(want), "{form}");
+        }
+        for bad in [
+            "",
+            "not-a-uuid",
+            "urn:uuid:a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1",
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a111",
+            "-a0eebc999c0b4ef8bb6d6bb9bd380a11",
+            "a0eebc999c0b4ef8bb6d6bb9bd380a11-",
+            "a0eebc99--9c0b-4ef8-bb6d-6bb9bd380a11",
+            "a0eeb-c99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+        ] {
+            assert_eq!(canonical_uuid(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn integers_take_their_canonical_form() {
+        use serde_json::json;
+        for (v, want) in [
+            (json!(7), json!(7)),
+            (json!("7"), json!(7)),
+            (json!("007"), json!(7)),
+            (json!("+7"), json!(7)),
+            (json!("-7"), json!(-7)),
+            (json!(7.0), json!(7)),
+            // Not integers: left as sent, for the store to judge.
+            (json!(7.5), json!(7.5)),
+            (json!("seven"), json!("seven")),
+            (json!(" 7"), json!(" 7")),
+            (json!(true), json!(true)),
+        ] {
+            assert_eq!(KeyType::Integer.canonical(&v), Ok(want.clone()), "{v}");
+        }
+        assert_eq!(KeyType::AsSent.canonical(&json!("007")), Ok(json!("007")));
+        assert!(KeyType::Uuid.canonical(&json!("nope")).is_err());
+    }
+
+    #[test]
+    fn stored_keys_are_checked_against_their_types() {
+        use KeyType::{AsSent, Integer, Uuid};
+        let uuid = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+        assert!(is_canonical_key(&format!("[\"{uuid}\"]"), &[Uuid]));
+        assert!(!is_canonical_key(
+            &format!("[\"{}\"]", uuid.to_uppercase()),
+            &[Uuid]
+        ));
+        assert!(is_canonical_key("[7]", &[Integer]));
+        assert!(!is_canonical_key("[\"7\"]", &[Integer]));
+        assert!(is_canonical_key("[\"A\",7]", &[AsSent, Integer]));
+        assert!(!is_canonical_key("[7]", &[AsSent, Integer]), "arity");
+        assert!(!is_canonical_key("not json", &[Integer]));
+    }
+
+    /// The pattern matches every canonical key of these shapes, and not the
+    /// non-canonical spellings (checked here as a plain regex would: by the
+    /// pieces it is built from).
+    #[test]
+    fn the_strict_pattern_is_built_per_type() {
+        use KeyType::{AsSent, Integer, Uuid};
+        assert_eq!(strict_key_pattern(&[Integer]), r"^\[-?(0|[1-9][0-9]*)\]$");
+        let p = strict_key_pattern(&[Uuid, AsSent]);
+        assert!(p.starts_with(r#"^\[""#) && p.ends_with(r"\]$"), "{p}");
+        assert!(p.contains("[0-9a-f]{8}-[0-9a-f]{4}"), "{p}");
     }
 
     #[test]

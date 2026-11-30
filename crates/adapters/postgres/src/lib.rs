@@ -28,8 +28,8 @@ use uuid::Uuid;
 
 use kulyrax_core::adapter::sql::adapter::SqlError;
 use kulyrax_core::adapter::sql::exec::{
-    self, GUARDS_COMPONENT, GUARDS_FORMAT, GuardCache, GuardFingerprint, GuardRow, KnownGuards,
-    Placeholders, ShadowTable, SqlTxn, SqlWrite, check_guards_format,
+    self, GUARDS_COMPONENT, GUARDS_FORMAT, GuardCache, GuardFingerprint, GuardRow, KeyType,
+    KnownGuards, Placeholders, ShadowTable, SqlTxn, SqlWrite, check_guards_format,
 };
 use kulyrax_core::adapter::sql::runtime::SqlRuntimeBuilder;
 use kulyrax_core::adapter::{AdapterError, AdapterResult, GuardState, Prepared, StorageAdapter};
@@ -357,11 +357,68 @@ impl PostgresAdapter {
             );
         }
         let arc = Arc::new(map);
-        if let Ok(mut m) = self.col_types.lock() {
+        // A table that does not exist yet (a rebuild's shadow, before the
+        // rebuild creates it) is looked up again.
+        if !arc.is_empty()
+            && let Ok(mut m) = self.col_types.lock()
+        {
             m.insert(table.to_string(), Arc::clone(&arc));
         }
         Ok(arc)
     }
+
+    /// Refuse to start (exit 4) on a mapped table whose guard lanes hold a
+    /// key not in canonical form for its key columns' types (written as sent
+    /// by an earlier version). Postgres filters with
+    /// [`exec::strict_key_pattern`], so only candidates are read, each then
+    /// checked exactly.
+    fn check_lane_keys(&self, client: &mut postgres::Client) -> Result<(), SqlError> {
+        for (table, columns) in exec::mapped_keys(&self.builder) {
+            let col_types = self.column_types(client, &table)?;
+            let types = key_types_for(&col_types, &columns);
+            if types.iter().all(|t| *t == KeyType::AsSent) {
+                continue;
+            }
+            let pattern = exec::strict_key_pattern(&types);
+            let rows = client
+                .query(
+                    "SELECT entity_key FROM kulyrax_projection_state \
+                     WHERE target_table = $1 AND entity_key !~ $2",
+                    &[&table, &pattern],
+                )
+                .map_err(pg_err)?;
+            for row in rows {
+                let key: String = row.get(0);
+                if !exec::is_canonical_key(&key, &types) {
+                    return Err(exec::non_canonical_lanes(
+                        &format!("Postgres adapter {}", self.id),
+                        &table,
+                        &key,
+                        &format!(
+                            "Rebuild the table from the full history: kulyrax rebuild --adapter {} \
+                             --events <the history> (with --config and --mappings)",
+                            self.id
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The canonical-key type of each of `columns`: `uuid` (and a domain over
+/// it) is [`KeyType::Uuid`], the integer types [`KeyType::Integer`], the
+/// rest as sent.
+fn key_types_for(col_types: &ColTypes, columns: &[String]) -> Vec<KeyType> {
+    columns
+        .iter()
+        .map(|c| match col_types.get(c).map(|t| t.kind) {
+            Some(PgColType::Uuid) => KeyType::Uuid,
+            Some(PgColType::SmallInt | PgColType::Int | PgColType::BigInt) => KeyType::Integer,
+            _ => KeyType::AsSent,
+        })
+        .collect()
 }
 
 impl StorageAdapter for PostgresAdapter {
@@ -388,7 +445,8 @@ impl StorageAdapter for PostgresAdapter {
                 let mut client = pool
                     .get()
                     .map_err(|e| SqlError::ExecutionFailed(e.to_string()))?;
-                exec::ensure_schema(PostgresTxn::begin(&mut client, Arc::default(), None)?)
+                exec::ensure_schema(PostgresTxn::begin(&mut client, Arc::default(), None)?)?;
+                self.check_lane_keys(&mut client)
             })
             .map_err(AdapterError::from)
     }
@@ -410,18 +468,24 @@ impl StorageAdapter for PostgresAdapter {
         let mut client = pool
             .get()
             .map_err(|e| AdapterError::WriteFailed(e.to_string()))?;
-        // Events that fail to plan are left to `handle`, which reports them.
+        // Events that fail to plan, or whose key is not valid for its column,
+        // are left to `handle`, which reports them.
         let plans: Vec<_> = events
             .iter()
             .filter_map(|e| {
-                exec::plan_event(
+                let mut p = exec::plan_event(
                     &self.id,
                     &self.builder,
                     &self.upcasters,
                     self.migration_policy,
                     e,
                 )
-                .ok()
+                .ok()?;
+                let col_types = self.column_types(&mut client, &p.plan.table).ok()?;
+                p.plan
+                    .canonicalize_key(&key_types_for(&col_types, &p.plan.primary_key_columns))
+                    .ok()?;
+                Some(p)
             })
             .collect();
         let mut statements = HashMap::new();
@@ -493,7 +557,7 @@ impl StorageAdapter for PostgresAdapter {
         if let Err(e) = self.prepared.require() {
             return self.failure(AdapterError::WriteFailed(e));
         }
-        let planned = match exec::plan_event(
+        let mut planned = match exec::plan_event(
             &self.id,
             &self.builder,
             &self.upcasters,
@@ -503,6 +567,34 @@ impl StorageAdapter for PostgresAdapter {
             Ok(p) => p,
             Err(result) => return result,
         };
+
+        let mut batch = match self.batch.lock() {
+            Ok(b) => b,
+            Err(_) => return self.failure(poisoned()),
+        };
+        let mut own_client = None;
+        let client = match batch.as_mut() {
+            Some(b) => &mut b.client,
+            None => {
+                let pool = match &self.pool {
+                    Ok(p) => p,
+                    Err(e) => return self.failure(AdapterError::WriteFailed(e.clone())),
+                };
+                match pool.get() {
+                    Ok(c) => own_client.insert(c),
+                    Err(e) => return self.failure(AdapterError::WriteFailed(e.to_string())),
+                }
+            }
+        };
+        let col_types = match self.column_types(client, &planned.plan.table) {
+            Ok(t) => t,
+            Err(e) => return self.failure(e.into()),
+        };
+        // The key in canonical form before anything reads or notes its lane.
+        let key_types = key_types_for(&col_types, &planned.plan.primary_key_columns);
+        if let Err(e) = planned.plan.canonicalize_key(&key_types) {
+            return self.failure(e.into());
+        }
         let plan = &planned.plan;
         // Before any write: this entity may have guard lanes from now on.
         match self.known.lock() {
@@ -510,32 +602,20 @@ impl StorageAdapter for PostgresAdapter {
             Err(_) => return self.failure(poisoned()),
         }
 
-        let mut batch = match self.batch.lock() {
-            Ok(b) => b,
-            Err(_) => return self.failure(poisoned()),
-        };
         let outcome = match batch.as_mut() {
-            Some(b) => self
-                .column_types(&mut b.client, &plan.table)
-                .and_then(|col_types| {
-                    let mut txn =
-                        PostgresTxn::joined(&mut b.client, col_types, Some(&mut b.statements))
-                            .deferred(&mut b.pending, &plan.entity_key);
-                    exec::project_in(&mut txn, plan, event, &mut b.cache)
-                }),
-            None => {
-                let pool = match &self.pool {
-                    Ok(p) => p,
-                    Err(e) => return self.failure(AdapterError::WriteFailed(e.clone())),
-                };
-                let mut client = match pool.get() {
-                    Ok(c) => c,
-                    Err(e) => return self.failure(AdapterError::WriteFailed(e.to_string())),
-                };
-                self.column_types(&mut client, &plan.table)
-                    .and_then(|col_types| PostgresTxn::begin(&mut client, col_types, None))
-                    .and_then(|txn| exec::project(txn, plan, event))
+            Some(b) => {
+                let mut txn =
+                    PostgresTxn::joined(&mut b.client, col_types, Some(&mut b.statements))
+                        .deferred(&mut b.pending, &plan.entity_key);
+                exec::project_in(&mut txn, plan, event, &mut b.cache)
             }
+            None => match own_client.as_mut() {
+                Some(client) => PostgresTxn::begin(client, col_types, None)
+                    .and_then(|txn| exec::project(txn, plan, event)),
+                None => Err(SqlError::ExecutionFailed(
+                    "no connection for the event".to_string(),
+                )),
+            },
         };
         exec::outcome_result(&self.id, &planned, outcome)
     }
@@ -768,7 +848,8 @@ fn bind_value(v: &Value, col_type: PgColType) -> Result<Bound, SqlError> {
     match col_type {
         PgColType::Uuid => v
             .as_str()
-            .and_then(|s| Uuid::parse_str(s).ok())
+            .and_then(exec::canonical_uuid)
+            .and_then(|s| Uuid::parse_str(&s).ok())
             .map(Bound::Uuid)
             .ok_or_else(|| SqlError::ExecutionFailed(format!("expected a UUID, got {v}"))),
         PgColType::Json => serde_json::to_string(v)
@@ -1496,6 +1577,8 @@ mod tests {
             "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11",
             "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}",
             "a0eebc999c0b4ef8bb6d6bb9bd380a11",
+            // Postgres also takes a hyphen after any group of four digits.
+            "a0ee-bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11",
         ] {
             assert_eq!(
                 bind_value(&json!(form), PgColType::Uuid).unwrap(),
@@ -1507,6 +1590,8 @@ mod tests {
             json!("not-a-uuid"),
             json!("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1"),
             json!("6f1c1e0a-zzzz-4a8e-9c3b-2f6a7d8e9f01"),
+            // Postgres refuses the URN form.
+            json!("urn:uuid:a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
             json!(42),
         ] {
             assert!(bind_value(&bad, PgColType::Uuid).is_err(), "{bad}");

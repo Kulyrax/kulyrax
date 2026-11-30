@@ -132,13 +132,37 @@ type and the value; for the last row, it is Postgres's own error, such as
 `column 'amount' (numeric(10,2)): invalid input syntax for type numeric:
 "twelve"`.
 
-Keys compare as sent: the guard keeps each entity's key text, so a UUID sent
-once upper-case and once lower-case is two entities to Kulyrax, though one
-row to Postgres. Send each key in one form.
-
 SQLite and MySQL bind values without reading the column types: SQLite as
 text, with the column's affinity applied; MySQL as the JSON value's own type,
 with MySQL's conversions.
+
+### Keys in canonical form (SQL)
+
+Each entity's guard lane is keyed by its primary-key values. Where the
+column's type says two spellings are one row, they are one lane: the key is
+put in canonical form first, so an older event in one spelling after a newer
+one in another is skipped as stale.
+
+| backend | key column | canonical form |
+|---|---|---|
+| Postgres | `uuid` (or a domain over it) | lower-case, hyphenated. Accepted: what Postgres accepts (any case, braces, hyphens after any group of four digits, or none); anything else fails the event |
+| Postgres | `smallint`, `integer`, `bigint` | the integer (these columns take JSON integers only) |
+| SQLite | a declared type containing `INT` (integer affinity) | the integer, for an integer, an integral float (`7.0`) or a string of digits with an optional sign (`"007"`); other values as sent |
+| MySQL | `tinyint` … `bigint` | the same as SQLite |
+| all | anything else (text, `numeric`, enums, MySQL `BINARY(16)` / `CHAR(36)` UUIDs, …) | as sent: send each key in one form |
+
+The row itself is written from the values as sent; the database reads them
+into the same row.
+
+**Lanes from earlier versions.** Before 1.0.0-rc.2, keys were kept as sent.
+At start, the SQLite, Postgres and MySQL backends look for a lane of a mapped
+table whose key is not in canonical form. If they find one, the start is
+refused (exit 4), naming the table and one such key: re-keying it could merge
+two lanes, or keep the wrong one. Rebuild the table from the full history
+(`kulyrax rebuild`, SQLite and Postgres). MySQL has no rebuild: empty the
+table, delete its lanes
+(`DELETE FROM kulyrax_projection_state WHERE target_table = '<table>'`) and
+replay the history.
 
 ## Document (`mappings/document/`)
 
