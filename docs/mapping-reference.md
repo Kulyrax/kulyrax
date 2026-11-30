@@ -104,6 +104,42 @@ columns:
   id: payload.id
 ```
 
+### Column types (Postgres)
+
+The Postgres backend reads each mapped table's column types when it first
+writes to it, and converts every mapped column the same way, key or value,
+one event at a time or batched. A mapped column that is not in the table
+fails the event, naming the column and the table.
+
+| column type | the event's value | written as |
+|---|---|---|
+| `smallint`, `integer`, `bigint` | a JSON integer that fits | that integer |
+| `real`, `double precision` | a JSON number | that number |
+| `boolean` | `true` / `false` | that boolean |
+| `timestamptz` | an RFC 3339 string (`2026-11-30T10:00:00+05:00`) | that instant |
+| `timestamp` | `YYYY-MM-DDTHH:MM:SS` or `YYYY-MM-DD HH:MM:SS` | that time |
+| `date` | `YYYY-MM-DD` | that date |
+| `text`, `varchar`, `char`, `citext`, `name` | any scalar | its text |
+| `uuid` (and a domain over it) | a UUID string: hyphenated, simple (32 hex digits), or braced, any case | a `uuid` |
+| `json`, `jsonb` | any JSON value | that JSON (a JSON string stays a JSON string: `"x"`) |
+| arrays (`integer[]`, `text[]`, `integer[][]`, …) | a JSON array, or a string holding a Postgres array literal (`{1,2}`) | an array of the element type |
+| anything else: `numeric`, `bytea`, `inet`, `interval`, enums, domains, user types | a scalar, as Postgres reads its text (`bytea` takes `\x…` hex) | parsed by Postgres as the column's type, as a literal would be |
+
+A JSON `null` writes SQL `NULL` in any column. A value that does not fit its
+column fails its event, and only that event: a batch holding one is rolled
+back and sent again one event at a time. The error names the column, its
+type and the value; for the last row, it is Postgres's own error, such as
+`column 'amount' (numeric(10,2)): invalid input syntax for type numeric:
+"twelve"`.
+
+Keys compare as sent: the guard keeps each entity's key text, so a UUID sent
+once upper-case and once lower-case is two entities to Kulyrax, though one
+row to Postgres. Send each key in one form.
+
+SQLite and MySQL bind values without reading the column types: SQLite as
+text, with the column's affinity applied; MySQL as the JSON value's own type,
+with MySQL's conversions.
+
 ## Document (`mappings/document/`)
 
 The identical mapping file routes to either document backend — `file`
