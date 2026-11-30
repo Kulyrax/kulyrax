@@ -1,5 +1,5 @@
 ---
-status: in-progress
+status: completed
 ---
 
 # Postgres: uuid keys and other non-native column types (rc.2)
@@ -32,7 +32,7 @@ notes; PR, merge when every required check is green.
 - [x] Tests for every type the owner listed, both paths; all green.
 - [x] MySQL and SQLite checked (Verification).
 - [x] Docs (mapping reference, Column types) and the rc.2 notes.
-- [ ] Gates and Docker suites green; PR; merged with every required check
+- [x] Gates and Docker suites green; PR; merged with every required check
   green.
 
 ## Decisions
@@ -69,6 +69,7 @@ notes; PR, merge when every required check is green.
 | Gates | scratchpad `e1-gates.sh` | fmt, clippy `-D warnings`, clippy `unstable-pb`, rustdoc: ok; workspace 170 binaries, 683 passed, 0 failed; 6 examples build |
 | Docker suites | scratchpad `docker-suites.sh`, `suite-runs/uuid2-20261130-093317` and `uuid3-20261130-094819` | mysql 36, redis 28, mongodb 31, elasticsearch 20, neo4j 35, source-postgres 18, ingest 17, cli 42 passed. postgres: 52/1 the first time, then 53/0. The one failure, `pg_rebuild_swaps_the_shadow_table_in`, counted 4 indexes for 2: its check (`pg_indexes WHERE tablename = $1`) counts every schema, and the local database's `public` held a same-named table from an old run (Windows reused the process id in the name `t_<pid>_<n>`; 400 such tables). Local clutter and a test that counts across schemas, not this change; the re-run (another pid) passed. A first suite run did not compile: my "before" run had shared this worktree's target directory and left main's `kulyrax-core` there; `cargo clean -p kulyrax-core` fixed it |
 | CI coverage | `.github/workflows/ci.yml`, the backend jobs' `--test` lists, against each crate's `tests/` | the Postgres job ran `pg_backend`, `pg_rename` and `pg_format` only, so neither `pg_types` nor G0's `pg_column_types` ran in CI (the workspace job has no database: they skip); the Neo4j job missed G0's `neo4j_edge_labels`. All three added. The MySQL job runs the whole crate; Redis, MongoDB and Elasticsearch list every suite that needs a server |
+| CI on #45 (recorded afterwards) | `gh pr checks 45`, head `427ec4b`; the `test (postgres)` and `test (neo4j)` job logs | 18/18 green. The Postgres job ran `pg_types` (5 passed, 11 s) and `pg_column_types` (2 passed); the Neo4j job ran `neo4j_edge_labels` (3 passed). Merged `d829442` (merge commit, `--match-head-commit`) |
 | MySQL | `crates/adapters/mysql/src/lib.rs` `execute_write`, `delete_row` (read) | keys and values both through `json_to_value`; no type introspection; a missing column is MySQL's own `Unknown column` error for both. No inconsistency |
 | SQLite | `crates/core/src/adapter/sql/sqlite.rs` `execute_write`, `delete_row` (read) | keys and values both `scalar_to_string`, bound as text; column affinity applies to the comparison. No inconsistency |
 
@@ -79,3 +80,11 @@ notes; PR, merge when every required check is green.
   docs and the rc.2 known limits.
 
 ## Outcome
+
+Fixed in #45, merged `d829442`. On Postgres, `uuid` is bound as a real uuid
+and every other non-native type is bound as text and cast to the column's
+own type, the same for key and value columns, one event at a time and
+batched. NULL binds for any type, and errors name the column. CI now runs the
+Postgres and Neo4j suites it had been skipping. The rc.2 notes are drafted in
+`RELEASES/v1.0.0-rc.2.md`. Still open: keys compare as sent (recorded under
+Risks).
