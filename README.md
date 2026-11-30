@@ -8,6 +8,8 @@ stores using explicit, schema-driven mappings. It is **projection-only**: it con
 event log it does not own and never produces, buffers, or stores events itself (see
 [`architecture.md` §1.1](architecture.md)).
 
+[▶ Your read model is just a projection (1-min video)](https://youtu.be/2QscvJPQ9so)
+
 Every storage kind has a real database backend, not just a file-backed default — SQL on
 SQLite, Postgres, or MySQL; key-value on Redis; document on MongoDB or Elasticsearch;
 graph on Neo4j — all behind the exact same sequence-gated idempotency model, alongside
