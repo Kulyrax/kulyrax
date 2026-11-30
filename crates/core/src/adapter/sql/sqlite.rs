@@ -237,38 +237,115 @@ impl SqliteAdapter {
         plan.canonicalize_key(&types)
     }
 
-    /// Refuse to start (exit 4) on a mapped table whose guard lanes hold a
-    /// key not in canonical form: written as sent by an earlier version.
-    /// Reads the table's lane keys, stopping at the first such key.
+    /// Make every mapped table's guard lanes canonical at start: lanes an
+    /// earlier version keyed as sent are re-keyed in place, in one
+    /// transaction per table, each change logged, when no two of them are
+    /// one lane in canonical form ([`exec::rekey_plan`]). When some are, the
+    /// start is refused (exit 4), naming the keys: only a rebuild can tell
+    /// which lane is right.
     fn check_lane_keys(&self, conn: &Connection) -> Result<(), SqlError> {
         for (table, columns) in exec::mapped_keys(&self.builder) {
             let types = self.key_types_for(conn, &table, &columns)?;
             if types.iter().all(|t| *t == KeyType::AsSent) {
                 continue;
             }
-            let mut stmt = conn
-                .prepare(
-                    "SELECT DISTINCT entity_key FROM kulyrax_projection_state WHERE target_table = ?1",
-                )
-                .map_err(sql_err)?;
-            let mut rows = stmt.query([&table]).map_err(sql_err)?;
-            while let Some(row) = rows.next().map_err(sql_err)? {
-                let key: String = row.get(0).map_err(sql_err)?;
-                if !exec::is_canonical_key(&key, &types) {
-                    return Err(exec::non_canonical_lanes(
-                        &format!("SQLite database {}", self.path),
-                        &table,
-                        &key,
-                        &format!(
-                            "Rebuild the table from the full history: kulyrax rebuild --adapter {} \
-                             --events <the history> (with --config and --mappings)",
-                            self.id
-                        ),
-                    ));
+            // `BEGIN IMMEDIATE`: the write lock first, so no other start
+            // re-keys or writes this table's lanes between the read and the
+            // updates.
+            conn.execute_batch("BEGIN IMMEDIATE").map_err(sql_err)?;
+            let committed = self.rekey_table(conn, &table, &types).and_then(|moves| {
+                conn.execute_batch("COMMIT")
+                    .map_err(sql_err)
+                    .map(|()| moves)
+            });
+            let moves = match committed {
+                Ok(moves) => moves,
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(e);
                 }
+            };
+            for (old, new) in moves {
+                eprintln!(
+                    "kulyrax: sqlite adapter {}: table {table}: guard lane key {old} -> {new} \
+                     (canonical form)",
+                    self.id
+                );
             }
         }
         Ok(())
+    }
+
+    /// [`SqliteAdapter::check_lane_keys`] for one table, inside its
+    /// transaction: the moves made, for the caller to log once committed.
+    fn rekey_table(
+        &self,
+        conn: &Connection,
+        table: &str,
+        types: &[KeyType],
+    ) -> Result<Vec<(String, String)>, SqlError> {
+        let mut non_canonical = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT entity_key, facet FROM kulyrax_projection_state WHERE target_table = ?1",
+                )
+                .map_err(sql_err)?;
+            let mut rows = stmt.query([table]).map_err(sql_err)?;
+            while let Some(row) = rows.next().map_err(sql_err)? {
+                let key: String = row.get(0).map_err(sql_err)?;
+                if !exec::is_canonical_key(&key, types) {
+                    non_canonical.push((key, row.get::<_, String>(1).map_err(sql_err)?));
+                }
+            }
+        }
+        if non_canonical.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut existing = std::collections::BTreeSet::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT facet FROM kulyrax_projection_state \
+                     WHERE target_table = ?1 AND entity_key = ?2",
+                )
+                .map_err(sql_err)?;
+            let targets: std::collections::BTreeSet<String> = non_canonical
+                .iter()
+                .filter_map(|(k, _)| exec::canonical_key(k, types))
+                .collect();
+            for target in targets {
+                let facets = stmt
+                    .query_map(params![table, target], |r| r.get::<_, String>(0))
+                    .map_err(sql_err)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(sql_err)?;
+                for facet in facets {
+                    existing.insert((target.clone(), facet));
+                }
+            }
+        }
+        let moves = exec::rekey_plan(&non_canonical, &existing, types).map_err(|collisions| {
+            exec::colliding_lanes(
+                &format!("SQLite database {}", self.path),
+                table,
+                &collisions,
+                &format!(
+                    "Rebuild the table from the full history: kulyrax rebuild --adapter {} \
+                     --events <the history> (with --config and --mappings)",
+                    self.id
+                ),
+            )
+        })?;
+        for (old, new) in &moves {
+            conn.execute(
+                "UPDATE kulyrax_projection_state SET entity_key = ?3 \
+                 WHERE target_table = ?1 AND entity_key = ?2",
+                params![table, old, new],
+            )
+            .map_err(sql_err)?;
+        }
+        Ok(moves)
     }
 
     /// The connection and the open batch, locked in that order.

@@ -1126,17 +1126,83 @@ pub fn strict_key_pattern(types: &[KeyType]) -> String {
     format!(r"^\[{}\]$", parts.join(","))
 }
 
-/// The start-up refusal (exit 4) for a table whose guard lanes hold keys
-/// written as sent, before keys were canonical: re-keying them silently
-/// could merge two lanes, or keep the wrong one. `example` is one such key;
-/// `repair` says what to run.
-pub fn non_canonical_lanes(store: &str, table: &str, example: &str, repair: &str) -> SqlError {
+/// `entity_key` with every value in canonical form for `types`, encoded
+/// again; `None` when it does not decode, has the wrong arity, or holds a
+/// value that cannot be made canonical (a uuid key that is not a UUID).
+pub fn canonical_key(entity_key: &str, types: &[KeyType]) -> Option<String> {
+    let Ok(Value::Array(values)) = serde_json::from_str::<Value>(entity_key) else {
+        return None;
+    };
+    if values.len() != types.len() {
+        return None;
+    }
+    let canonical = values
+        .iter()
+        .zip(types)
+        .map(|(v, t)| t.canonical(v).ok())
+        .collect::<Option<Vec<_>>>()?;
+    super::runtime::encode_entity_key(&canonical).ok()
+}
+
+/// How a table's guard lanes written as sent (before keys were canonical)
+/// become canonical: each `(old key, new key)`, or, when that would merge
+/// lanes, every collision, for the refusal.
+///
+/// `non_canonical` is every lane `(key, facet)` whose key is not canonical;
+/// `existing` is every lane already stored under one of their canonical
+/// keys. A collision is two lanes that would end up at one `(key, facet)`:
+/// a non-canonical lane whose canonical lane exists, or two non-canonical
+/// lanes with one canonical key and facet. Merging them would keep one
+/// lane's sequence and lose the other's, so the table must be rebuilt. A key
+/// that cannot be made canonical is refused the same way.
+pub fn rekey_plan(
+    non_canonical: &[(String, String)],
+    existing: &BTreeSet<(String, String)>,
+    types: &[KeyType],
+) -> Result<Vec<(String, String)>, Vec<String>> {
+    let mut claimed: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut collisions = Vec::new();
+    let mut moves: BTreeSet<(String, String)> = BTreeSet::new();
+    for (old, facet) in non_canonical {
+        let Some(new) = canonical_key(old, types) else {
+            collisions.push(format!("{old} cannot be made canonical"));
+            continue;
+        };
+        let lane = (new.clone(), facet.clone());
+        let facet_note = if facet.is_empty() {
+            String::new()
+        } else {
+            format!(" (facet {facet})")
+        };
+        if existing.contains(&lane) {
+            collisions.push(format!("{old} and {new}{facet_note}"));
+        } else if let Some(other) = claimed.get(&lane) {
+            collisions.push(format!("{other} and {old}, both {new}{facet_note}"));
+        } else {
+            claimed.insert(lane, old.clone());
+            moves.insert((old.clone(), new));
+        }
+    }
+    if collisions.is_empty() {
+        Ok(moves.into_iter().collect())
+    } else {
+        collisions.sort();
+        collisions.dedup();
+        Err(collisions)
+    }
+}
+
+/// The start-up refusal (exit 4) for a table whose lanes written as sent
+/// cannot be re-keyed in place ([`rekey_plan`]'s collisions): two spellings
+/// of one key hold two lanes, and which one is right only a rebuild from the
+/// history can tell. `repair` says what to run.
+pub fn colliding_lanes(store: &str, table: &str, collisions: &[String], repair: &str) -> SqlError {
     SqlError::Format(crate::format::FormatError::new(
         store,
         crate::format::FormatProblem::Unrecognized(format!(
-            "table {table}: its guard lanes hold keys as an earlier version wrote them, not in \
-             canonical form (for example {example}), so two spellings of one key may hold two \
-             lanes. {repair}"
+            "table {table}: its guard lanes hold keys as an earlier version wrote them, and some \
+             are one key in canonical form: {}. {repair}",
+            collisions.join("; ")
         )),
     ))
 }
@@ -1312,6 +1378,62 @@ mod tests {
         assert!(is_canonical_key("[\"A\",7]", &[AsSent, Integer]));
         assert!(!is_canonical_key("[7]", &[AsSent, Integer]), "arity");
         assert!(!is_canonical_key("not json", &[Integer]));
+    }
+
+    #[test]
+    fn lanes_rekey_unless_two_become_one() {
+        use KeyType::Integer;
+        let lanes = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter()
+                .map(|(k, f)| (k.to_string(), f.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            canonical_key("[\"007\"]", &[Integer]).as_deref(),
+            Some("[7]")
+        );
+        assert_eq!(canonical_key("[1,2]", &[Integer]), None, "arity");
+
+        // No collision: each moves; one key's facets move together.
+        let moves = rekey_plan(
+            &lanes(&[("[\"7\"]", ""), ("[\"7\"]", "price"), ("[\"8\"]", "")]),
+            &BTreeSet::from([("[9]".to_string(), String::new())]),
+            &[Integer],
+        );
+        assert_eq!(
+            moves,
+            Ok(vec![
+                ("[\"7\"]".to_string(), "[7]".to_string()),
+                ("[\"8\"]".to_string(), "[8]".to_string()),
+            ])
+        );
+
+        // The canonical lane exists already.
+        let err = rekey_plan(
+            &lanes(&[("[\"7\"]", "")]),
+            &BTreeSet::from([("[7]".to_string(), String::new())]),
+            &[Integer],
+        )
+        .unwrap_err();
+        assert_eq!(err, ["[\"7\"] and [7]"]);
+
+        // Two spellings, one canonical lane; another facet does not collide.
+        let err = rekey_plan(
+            &lanes(&[("[\"7\"]", ""), ("[\"007\"]", ""), ("[\"8\"]", "a")]),
+            &BTreeSet::from([("[8]".to_string(), "b".to_string())]),
+            &[Integer],
+        )
+        .unwrap_err();
+        assert_eq!(err, ["[\"7\"] and [\"007\"], both [7]"]);
+
+        // A uuid key that is not a UUID cannot be re-keyed.
+        let err = rekey_plan(
+            &lanes(&[("[\"nope\"]", "")]),
+            &BTreeSet::new(),
+            &[KeyType::Uuid],
+        )
+        .unwrap_err();
+        assert_eq!(err, ["[\"nope\"] cannot be made canonical"]);
     }
 
     /// The pattern matches every canonical key of these shapes, and not the

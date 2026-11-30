@@ -3,9 +3,10 @@
 //! (integer affinity) and must be one guard lane, so an older event in one
 //! spelling after a newer one in the other is stale.
 //!
-//! A database whose guard lanes hold keys as an earlier version wrote them
-//! (not canonical) is refused at start (a format refusal, exit 4), naming
-//! the table and the repair; Kulyrax does not re-key it silently.
+//! Guard lanes an earlier version keyed as sent are re-keyed in place at
+//! start, each change logged, unless two of them are one key in canonical
+//! form: then the start is refused (a format refusal, exit 4), naming the
+//! table, the keys and the repair.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -109,41 +110,80 @@ fn an_integer_key_in_another_spelling_is_the_same_entity() {
     }
 }
 
-/// A guard lane keyed as sent (`["7"]`, as rc.1 and earlier wrote it for an
-/// event that sent `"7"`) is refused at start, naming the table, the key and
-/// the repair. Nothing is re-keyed.
+fn insert_lane(db: &Path, key: &str, seq: i64) {
+    rusqlite::Connection::open(db)
+        .and_then(|c| {
+            c.execute(
+                "INSERT INTO kulyrax_projection_state \
+                 (target_table, entity_key, facet, last_sequence, last_event_id, deleted, permanent, processed_at) \
+                 VALUES ('t', ?1, '', ?2, 'old', 0, 0, '2026-11-30T00:00:00Z')",
+                rusqlite::params![key, seq],
+            )
+        })
+        .expect("lane");
+}
+
+fn lanes(db: &Path) -> Vec<(String, i64)> {
+    let c = rusqlite::Connection::open(db).expect("open");
+    let mut s = c
+        .prepare("SELECT entity_key, last_sequence FROM kulyrax_projection_state WHERE target_table = 't' ORDER BY entity_key")
+        .expect("prepare");
+    s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("lanes")
+}
+
+/// Lanes keyed as sent (`["7"]`, `["008"]`, as rc.1 and earlier kept keys
+/// an event sent as strings), none of which is another's canonical key, are
+/// re-keyed in place at start (`[7]`, `[8]`), keeping their sequences; an
+/// older event is then stale against them.
 #[test]
-fn a_lane_keyed_as_sent_is_refused_at_start() {
+fn lanes_keyed_as_sent_are_rekeyed_at_start() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = db_with_table(dir.path());
     adapter(&db)
         .prepare()
         .expect("first start creates the guard table");
-    rusqlite::Connection::open(&db)
-        .and_then(|c| {
-            c.execute_batch(
-                "INSERT INTO kulyrax_projection_state \
-                 (target_table, entity_key, facet, last_sequence, last_event_id, deleted, permanent, processed_at) \
-                 VALUES ('t', '[\"7\"]', '', 5, 'e5', 0, 0, '2026-11-30T00:00:00Z')",
-            )
-        })
-        .expect("lane");
+    insert_lane(&db, "[\"7\"]", 5);
+    insert_lane(&db, "[\"008\"]", 6);
+    let a = adapter(&db);
+    a.prepare().expect("re-keyed, not refused");
+    assert_eq!(
+        lanes(&db),
+        vec![("[7]".to_string(), 5), ("[8]".to_string(), 6)]
+    );
+    let o = format!(
+        "{:?}",
+        a.handle(&set(3, serde_json::json!(7), "older")).outcome
+    );
+    assert_eq!(o, "Skipped(StaleSequence)");
+}
+
+/// Two lanes that are one key in canonical form (`["7"]` and `[7]`, two
+/// spellings that each got a lane before rc.2) cannot both be kept: the
+/// start is refused, naming the table, both keys and the repair, and no lane
+/// is changed.
+#[test]
+fn colliding_lanes_are_refused_at_start() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = db_with_table(dir.path());
+    adapter(&db)
+        .prepare()
+        .expect("first start creates the guard table");
+    insert_lane(&db, "[\"7\"]", 5);
+    insert_lane(&db, "[7]", 3);
     let err = adapter(&db).prepare().expect_err("refused");
     assert!(matches!(err, AdapterError::Format(_)), "{err:?}");
     let msg = err.to_string();
-    for want in ["table t", "[\"7\"]", "kulyrax rebuild"] {
+    for want in ["table t", "[\"7\"] and [7]", "kulyrax rebuild"] {
         assert!(msg.contains(want), "{want}: {msg}");
     }
-    let lanes: i64 = rusqlite::Connection::open(&db)
-        .and_then(|c| {
-            c.query_row(
-                "SELECT count(*) FROM kulyrax_projection_state WHERE entity_key = '[\"7\"]'",
-                [],
-                |r| r.get(0),
-            )
-        })
-        .expect("count");
-    assert_eq!(lanes, 1, "the lane is left as it is");
+    assert_eq!(
+        lanes(&db),
+        vec![("[\"7\"]".to_string(), 5), ("[7]".to_string(), 3)],
+        "nothing changed"
+    );
 }
 
 /// A text key is compared as sent: `"7"` and `7` in a TEXT column are two
