@@ -65,8 +65,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: cargo test -p kulyrax-adapter-postgres --test pg_backend --test pg_rename --test pg_format
-        run: cargo test -p kulyrax-adapter-postgres --test pg_backend --test pg_rename --test pg_format
+      - name: cargo test -p kulyrax-adapter-postgres (every suite that needs Postgres)
+        run: cargo test -p kulyrax-adapter-postgres --test pg_backend --test pg_rename --test pg_format --test pg_column_types --test pg_types
         env:
           KULYRAX_PG_URL: postgres://postgres:kulyrax@localhost:5432/kulyrax_ci
       # The F-01 regression; its foreign-key case runs here.
@@ -179,8 +179,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: cargo test -p kulyrax-adapter-neo4j --test neo4j_backend --test neo4j_rename --test neo4j_format
-        run: cargo test -p kulyrax-adapter-neo4j --test neo4j_backend --test neo4j_rename --test neo4j_format
+      - name: cargo test -p kulyrax-adapter-neo4j (every suite that needs Neo4j)
+        run: cargo test -p kulyrax-adapter-neo4j --test neo4j_backend --test neo4j_rename --test neo4j_format --test neo4j_edge_labels
         env:
           KULYRAX_NEO4J_URI: bolt://localhost:7687
           KULYRAX_NEO4J_USER: neo4j
